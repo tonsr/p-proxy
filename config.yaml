@@ -1,0 +1,122 @@
+version: '202603161336'
+proxy_server:
+  http_proxy_enable: true
+  https_proxy_enable: true
+  socks5_proxy_enable: true
+  ws_proxy:
+    enable: true
+    path: /ws
+    token: '1234567890'
+    rate_limit_per_minute: 1
+  web_ui:
+    enable: true
+    path: /ui
+  # p2p:
+  #   enable: true
+  #   stun_server: 
+  #   - stun.l.google.com:19302
+  #   - stun.cloudflare.com:3478
+  #   register_server: https://162.159.22.47/p2p-register?p2p-id=cloudflare-p2p&token=Yx521Tmh&user-id=admin
+  #   fallback_data_server: wss://162.159.22.47/p2p-data?conn-id={conn-id}&from-id=cloudflare-p2p&to-id={target-id}&token=Yx521Tmh&user-id=admin
+  allow_anonymous: true
+  no_tls_enable: true
+  bind_address: 0.0.0.0
+  bind_port: 51082
+  tls_enable: false
+  tls_cert_file: null
+  tls_key_file: null
+  tls_bind_port: null
+  log:
+    enable: false
+    level: debug
+    path: ./proxy.log
+    encoding: json
+  allow_direct_access: true
+  direct_access_white_list:
+  users:
+  - name: admin
+    password: admin
+    auth_rules: prod, outer
+    is_admin: true
+  - name: user
+    password: user
+    auth_rules: outer
+    is_admin: false
+  dns_domains:
+  - name: cloudflared
+    domains: '*.workers.dev'
+    servers:
+    - 1.1.1.1:53
+  - name: google
+    domains: '*.google.com'
+    servers:
+    - 8.8.8.8:53
+  rules:
+  - name: prod
+    target: HTTP 10.1.1.100:50808
+    domains: 11.71.228.38:32567, *.xjyt.petrochina
+    headers: null
+    websocket-tunnel:
+    - tunnel_name: git-tunnel1
+      name: 代码提交隧道
+      target: gitlab.dev.xjyt.petrochina:30022
+      type: tcp
+      bind_address: 127.0.0.1:30022
+      user: null
+      auto_connect: null
+  - name: loudian
+    target: HTTP 10.1.1.100:36688
+    domains: 11.71.228.38:31319, 11.71.228.34:31175, 11.71.228.34:30129
+    headers: null
+    websocket-tunnel: null
+  - name: changqing
+    target: SOCKS5 10.1.1.91:6001
+    domains: 192.168.128.221
+    headers: null
+    websocket-tunnel: null
+  - name: shunyi
+    target: SOCKS5 192.168.4.29:51080
+    domains: 192.168.57.1/24
+    headers: null
+    websocket-tunnel: null
+  # WSS 上游可选 ECH：enable 后 inner 默认取 Host 或 URL 域名；TCP 默认连 URL host，可用 connect-host 改外层。
+  # ech-config-file 为二进制 ECHConfigList；不设文件时 ech-doh-lookup 通过 DoH 查 HTTPS 记录的 echconfig。
+  - name: outer
+    # target: wss://108.162.198.56/ws?token=Yx521Tmh&proxy={domain}
+    target: wss://104.21.36.210/ws?token=Yx521Tmh&proxy={domain}
+    domains: "*.google,*.google.com,*.docker.com,*.docker.io,*.sharepoint.com,*.browser-intake-datadoghq.com,*.awswaf.com,*.openai.com,*.huggingface.co,*.githubassets.com,*.githubusercontent.com,*.github.com,*.sentry.io,*.chatgpt.com,*.mypikpak.com,plugins.jetbrains.com,downloads.marketplace.jetbrains.com,*.gstatic.com,*.googleapis.com,*.facebook.com,*.facebook.net,*.fbcdn.net,*.fbsbx.com,*.youtube.com,*.ytimg.com,*.netflix.com,*.netflix.net,*.netflixdnstest1.com,*.netflixdnstest10.com,*.netflixdnstest2.com,*.netflixdnstest3.com,*.netflixdnstest4.com,*.netflixdnstest5.com,*.netflixdnstest6.com,*.netflixdnstest7.com,*.netflixdnstest8.com,*.netflixdnstest9.com,*.netflixinvestor.com,*.netflixtechblog.com,*.nflxext.com,*.nflximg.com,*.nflximg.net,*.nflxsearch.net,*.nflxso.net,*.nflxvideo.net,*.byteoversea.com,*.muscdn.com,*.musical.ly,*.tik-tokapi.com,*.tiktok.com,*.tiktokcdn.com,*.tiktokcdn-us.com,*.tiktokw.us,*.tiktokv.us,*.tiktokv.com,*.akamaized.net,*.visualstudio.com,*.crates.io,security.ubuntu.com,dl-cdn.alpinelinux.org,183.47.101.221,sign.lagrangecore.org,archive.ubuntu.com,s.clarity.ms,*.6sc.co,t.contentsquare.net,*.fostmar.online"
+    wss-ech:
+      enable: true
+      inner_hostname: 'socks6.tangminghao2021.workers.dev'
+      ech_config_file: './echconfig.bin'
+      doh_cloudflare: true
+      doh_lookup: true
+    headers:
+    # - 'Host: socks.tangminghao2021.workers.dev'
+    # - 'Host: socks5.zxtt.site'
+    # - 'Host: 1a8da824-b7d3-4347-adab-d4aa47f113c9.preview.devprod.cloudflare.dev'
+    # - 'Host: steep-salad-1699.ak48159.workers.dev'
+    # - 'Host: socks7.ak48159.workers.dev'
+    - 'Host: socks6.tangminghao2021.workers.dev'
+    - 'Accept: */*'
+    - 'Accept-Language: zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2'
+    - 'Cache-Control: no-cache'
+    - 'Connection: Upgrade'
+    - 'Pragma: no-cache'
+    - 'Upgrade: websocket'
+    websocket-tunnel: null
+  # - name: home-p2p
+  #   #p2p注册地址 返回所有连接信息  
+  #   # 收到 newconnect 时自动向 p2p-data 注册一条wss数据流 写入 conn-id 和 from-id 后通过该wss数据流进行转发 
+  #   # 收到 closeconnect 时自动关闭该wss数据流
+  #   # 收到 ack 时 意为连接建立成功 可以通过udp开始转发数据
+  #   target: wss://162.159.22.47/p2p-register?p2p-id=home-p2p&token=Yx521Tmh&user-id=admin 
+  #   domains: "192.168.4.198:51080"
+  #   websocket-tunnel:
+  #   - tunnel_name: p2p-tunnel1
+  #     name: p2p隧道
+  #     target: 192.168.4.198:51080
+  #     type: tcp
+  #     bind_address: 127.0.0.1:30023
+  #     user: admin
+  #     auto_connect: true

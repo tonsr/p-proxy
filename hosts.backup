@@ -1,0 +1,130 @@
+#qax_vpn_client 2025-09-04_16:33:46 start -------------
+#qax_vpn_client end =========================
+
+
+﻿# Copyright (c) 1993-2009 Microsoft Corp.
+#
+# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.
+#
+# This file contains the mappings of IP addresses to host names. Each
+# entry should be kept on an individual line. The IP address should
+# be placed in the first column followed by the corresponding host name.
+# The IP address and the host name should be separated by at least one
+# space.
+#
+# Additionally, comments (such as these) may be inserted on individual
+# lines or following the machine name denoted by a '#' symbol.
+#
+# For example:
+#
+#      102.54.94.97     rhino.acme.com   # source server
+#38.25.63.10     x.acme.com# x client host
+162.159.40.226 githubjs.tangminghao2021.workers.dev
+# localhost name resolution is handled within DNS itself.
+#	127.0.0.1localhost
+#	::1      localhost
+127.0.0.1 2d.ywdpt.iosp.xjyt.petrochina
+
+127.0.0.1   localhost
+127.0.0.1   activate.navicat.com
+127.0.0.1   license.sublimehq.com
+127.0.0.1   thirdwx.qlogo.cn
+127.0.0.1   kbangserver.kuwo.cn
+
+127.0.0.1   cv6nas.zxtt.asia
+162.159.44.111 socks5.zxtt.asia
+
+127.0.0.1   kubernetes.docker.internal
+127.0.0.1   host.docker.internal
+
+104.21.88.66 openstreetmap.org
+104.21.88.66 www.openstreetmap.org
+
+192.168.4.13	x
+
+18.65.100.107   resources.jetbrains.com
+13.32.54.63     plugins.jetbrains.com
+#104.21.84.129 *.workers.dev
+#104.21.84.129 proxy.zx-t.top
+#104.21.84.129 github.zx-t.top
+#104.21.84.129 docker.zx-t.top
+104.21.84.129 socks2.zx-t.top
+
+#104.21.41.76 socks2.tangminghao2021.workers.dev
+#104.21.41.76 proxy.tangminghao2021.workers.dev
+
+3.227.15.173  x-1-ps.hf.space
+#18.209.85.126  x-1-ps.hf.space
+#18.209.85.126  x-1-s2.hf.space
+
+10.1.1.80  edgex-core-command
+
+10.1.1.105  front-ys.hxzn.xa
+10.1.1.105  gateway-ys.hxzn.xa
+10.1.1.105  2d-ys.hxzn.xa
+104.24.38.118 sy.zxtt.asia
+
+
+10.1.1.70 kmp.opc.test
+10.1.1.51 lh.hxzn.xa
+
+10.244.4.150  tdengine
+10.1.1.119 tdengine-hxzn
+# Added by Docker Desktop
+192.168.4.24 host.docker.internal
+192.168.4.24 gateway.docker.internal
+# To allow the same kube context to work on the host and the container:
+127.0.0.1 kubernetes.docker.internal
+# End of section
+10.1.1.51 harbor.choerodon.hxzn.xa
+10.1.1.51 gitlab.choerodon.hxzn.xa
+10.1.1.51 chart.choerodon.hxzn.xa
+10.1.1.51 sonarqube.choerodon.hxzn.xa
+10.1.1.51 api.choerodon.hxzn.xa
+10.1.1.51 notify.choerodon.hxzn.xa
+10.1.1.51 devops.choerodon.hxzn.xa
+10.1.1.51 hzero.choerodon.hxzn.xa
+10.1.1.51 app.choerodon.hxzn.xa
+10.1.1.51 minio.choerodon.hxzn.xa
+10.1.1.51 nexus.choerodon.hxzn.xa
+10.1.1.51 register.hzero.org
+10.1.1.51 conf.hzero.org
+10.1.1.51 gateway.hzero.org
+10.1.1.52 gitlab.hxzn.xa
+10.1.1.51 nacos-iosp.hzero.org
+10.1.1.51 gitlab.hxzn.choerodon.io
+10.1.1.51 minio.hxzn.choerodon.io
+10.1.1.51 harbor.hxzn.choerodon.io
+10.1.1.51 chart.hxzn.choerodon.io
+10.1.1.51 nexus.hxzn.choerodon.io
+10.1.1.51 sonarqube.hxzn.choerodon.io
+10.1.1.51 api.hxzn.choerodon.io
+10.1.1.51 notify.hxzn.choerodon.io
+10.1.1.51 devops.hxzn.choerodon.io
+10.1.1.51 hzero.hxzn.choerodon.io
+10.1.1.51 app.hxzn.choerodon.io
+10.1.1.51 register.hxzn.choerodon.io
+10.1.1.51 swagger.hxzn.choerodon.io
+10.1.1.51 gateway-uat.hzero.org
+10.1.1.51 front-uat.hzero.org
+10.1.1.51 gateway-iosp.hzero.org
+10.1.1.51 front-iosp.hzero.org
+10.1.1.51 gateway-yw.hzero.org
+10.1.1.51 front-yw.hzero.org
+10.1.1.51 gateway-yw.hzero.qa
+10.1.1.51 front-yw.hzero.qa
+10.1.1.53 rancher.hxzn.xa
+10.1.1.70 minio.hx.com
+10.1.1.70 racnher-dev.hx.com
+10.1.1.70 front-opc.hx.com
+10.1.1.70 gateway-opc.hx.com
+10.1.1.70 nacos-opc.hx.com
+10.1.1.70 minio-opc.hx.com
+10.1.1.70 nexus.hx.com
+10.1.1.51 longhorn-ui.hxzn.com
+10.1.1.51 zhong-uat.hxzn.com
+10.1.1.51 zgw-uat.hxzn.com 
+10.1.1.51 zvform-uat.hxzn.com
+10.1.1.51 znacos-uat.hxzn.com
+
+127.0.0.1 gitlab.dev.xjyt.petrochina

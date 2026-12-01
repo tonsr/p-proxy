@@ -544,5 +544,13 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
   .tw-check{padding-top:4px}
 }
 
+.tw-legacy{
+  font-size:11px;padding:2px 8px;border-radius:5px;
+  color:#fbbf24;background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.28);
+}
+.tw-note{
+  padding:10px 14px;font-size:11.5px;color:var(--muted2);line-height:1.6;
+  border-top:1px solid rgba(255,255,255,.05);
+}
 /* hidden 必须真的隐藏（按钮自带 display 会覆盖属性） */
 [hidden]{display:none!important}

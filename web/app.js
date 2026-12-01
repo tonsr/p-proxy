@@ -458,7 +458,7 @@ function initConfig() {
   }
 
   function twEmpty() {
-    return { tunnel_name: '', name: '', target: '', type: 'ssh', bind_address: '', user: '', auto_connect: false };
+    return { tunnel_name: '', name: '', target: '', type: 'tcp', bind_address: '', user: '', auto_connect: false };
   }
 
   function twSplit(it) {
@@ -506,10 +506,8 @@ function initConfig() {
       out.push('- tunnel_name: ' + yamlScalar(t.tunnel_name));
       out.push('  name: ' + yamlScalar(t.name));
       out.push('  target: ' + yamlScalar(t.target));
-      out.push('  type: ' + (t.type === 'tcp' ? 'tcp' : 'ssh'));
+      out.push('  type: tcp');
       if (t.bind_address) out.push('  bind_address: ' + yamlScalar(t.bind_address));
-      if (t.user) out.push('  user: ' + yamlScalar(t.user));
-      if (t.auto_connect) out.push('  auto_connect: true');
     });
     return out;
   }
@@ -604,30 +602,28 @@ function initConfig() {
   function twEditor(ri, it) {
     const tws = it.tunnels || [];
     let h = '<div class="twblock"><div class="tw-head">' +
-      '<span>端口隧道<em>把远端服务映射到本地端口 / 网页终端</em></span>' +
+      '<span>端口隧道<em>本地监听一个端口，经上游转发到远端服务</em></span>' +
       '<button type="button" class="btn-mini" data-act="tw-add" data-ri="' + ri + '">+ 新增隧道</button></div>';
     if (!tws.length) {
-      h += '<div class="tw-empty">未配置隧道。SSH 类型在浏览器里开终端，TCP 类型在本地监听一个端口并用它访问远端服务。</div>';
+      h += '<div class="tw-empty">未配置隧道。新增后在本机 bind_address 上监听，访问该端口就等于直连远端 target。</div>';
     }
     tws.forEach(function (t, ti) {
-      const isTcp = t.type === 'tcp';
+      const legacy = t.type !== 'tcp';
       h += '<div class="tw"><div class="tw-hd">' +
         '<span class="tw-n">隧道 #' + (ti + 1) + '</span>' +
-        '<span class="tw-tag ' + (isTcp ? 'tcp' : 'ssh') + '">' + (isTcp ? 'TCP 本地端口' : 'SSH 网页终端') + '</span>' +
+        '<span class="tw-tag tcp">TCP · 本地端口</span>' +
+        (legacy ? '<span class="tw-legacy">旧 WebSSH 条目 · 保存后按 TCP 处理，请补本地监听地址</span>' : '') +
         '<button type="button" class="btn-mini danger" data-act="tw-del" data-ri="' + ri + '" data-ti="' + ti + '">删除</button></div>' +
         '<div class="tw-grid">' +
-        twField(ri, ti, 'tunnel_name', '隧道标识', t.tunnel_name, '规则内唯一，如 home-ssh') +
-        twField(ri, ti, 'name', '显示名', t.name, '页面里展示的名字') +
-        '<label class="tw-f"><span>类型</span><select data-tw="type" data-ri="' + ri + '" data-ti="' + ti + '">' +
-        '<option value="ssh"' + (isTcp ? '' : ' selected') + '>SSH · 网页终端</option>' +
-        '<option value="tcp"' + (isTcp ? ' selected' : '') + '>TCP · 绑定本地端口</option></select></label>' +
-        twField(ri, ti, 'target', '远端地址', t.target, 'host:port，如 10.0.0.5:22') +
-        twField(ri, ti, 'bind_address', isTcp ? '本地监听地址（必填）' : '本地监听地址', t.bind_address, '如 127.0.0.1:18889') +
-        twField(ri, ti, 'user', 'SSH 用户', t.user, '密码在终端里手动输入') +
-        '<label class="tw-f tw-check"><input type="checkbox" data-tw="auto_connect" data-ri="' + ri + '" data-ti="' + ti + '"' +
-        (t.auto_connect ? ' checked' : '') + '><span>访问时自动连接</span></label>' +
+        twField(ri, ti, 'tunnel_name', '隧道标识', t.tunnel_name, '规则内唯一，如 home-db') +
+        twField(ri, ti, 'name', '显示名', t.name, '列表里展示的名字') +
+        twField(ri, ti, 'target', '远端地址', t.target, 'host:port，如 10.0.0.6:5432') +
+        twField(ri, ti, 'bind_address', '本地监听地址（必填）', t.bind_address, '127.0.0.1:15432 只给本机，0.0.0.0 对局域网开放') +
         '</div></div>';
     });
+    if (tws.length) {
+      h += '<div class="tw-note">监听端口在进程启动时绑定，保存配置后要重启进程才真正开始监听。</div>';
+    }
     return h + '</div>';
   }
 
@@ -676,13 +672,9 @@ function initConfig() {
       const it = rulesState.items[ri];
       if (!it || !it.tunnels || !it.tunnels[ti]) return;
       const tw = it.tunnels[ti];
-      const f = t.dataset.tw;
-      if (f === 'auto_connect') tw.auto_connect = !!t.checked;
-      else if (f === 'type') tw.type = (t.value === 'tcp' ? 'tcp' : 'ssh');
-      else tw[f] = t.value;
+      tw[t.dataset.tw] = t.value;
       it.dirty = true;
       syncRules();
-      if (f === 'type') renderForm();
       return;
     }
     if (t.dataset.f == null || t.dataset.ri == null) return;

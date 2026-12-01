@@ -76,3 +76,172 @@ code{font-family:var(--mono);font-size:12px;background:var(--panel2);padding:1px
   .main{padding:18px 16px 40px}
   .grid{grid-template-columns:repeat(2,1fr)}
 }
+
+/* ==== fd-form-styles: 配置页结构化表单 ==== */
+/* 配置页：结构化表单样式（配合 app.css，只限本页使用） */
+
+.subtabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 16px;
+  border-bottom: 1px solid var(--line, #23262e);
+  padding-bottom: 10px;
+}
+.subtab {
+  background: transparent;
+  color: var(--muted, #8b929f);
+  border: 1px solid transparent;
+  padding: 6px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: .15s;
+}
+.subtab:hover { color: var(--fg, #e6e8ec); background: rgba(255,255,255,.04); }
+.subtab.active {
+  color: #fff;
+  background: rgba(77,124,255,.16);
+  border-color: rgba(77,124,255,.4);
+}
+.dirty {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--warn, #f5a524);
+}
+#btnSave.accent {
+  box-shadow: 0 0 0 3px rgba(77,124,255,.25);
+}
+
+.fgroup {
+  background: var(--card, #15171c);
+  border: 1px solid var(--line, #23262e);
+  border-radius: 10px;
+  padding: 16px 18px 6px;
+  margin-bottom: 14px;
+}
+.fgroup h3 {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg, #e6e8ec);
+  letter-spacing: .3px;
+}
+.fgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 24px;
+}
+.frow {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px dashed rgba(255,255,255,.05);
+}
+.fgrid .frow:last-child { border-bottom: 0; }
+.frow label {
+  font-size: 13px;
+  color: var(--fg, #e6e8ec);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.fctl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fctl input[type=text],
+.fctl input[type=number],
+.fctl select {
+  width: 100%;
+  min-width: 0;
+  background: #0d0f13;
+  border: 1px solid var(--line, #23262e);
+  color: var(--fg, #e6e8ec);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  outline: none;
+  transition: .15s;
+}
+.fctl input:focus,
+.fctl select:focus {
+  border-color: rgba(77,124,255,.65);
+  box-shadow: 0 0 0 3px rgba(77,124,255,.15);
+}
+.fctl input::placeholder { color: #4a4f5a; }
+.unit {
+  font-size: 12px;
+  color: var(--muted, #8b929f);
+  white-space: nowrap;
+}
+.fdesc {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--muted, #8b929f);
+  padding-left: 142px;
+  line-height: 1.5;
+  margin-top: -2px;
+}
+.cold {
+  font-size: 10px;
+  color: var(--warn, #f5a524);
+  border: 1px solid rgba(245,165,36,.35);
+  background: rgba(245,165,36,.1);
+  padding: 0 4px;
+  border-radius: 4px;
+  line-height: 15px;
+}
+.undef-tag {
+  font-size: 10px;
+  color: var(--muted, #8b929f);
+  border: 1px solid var(--line, #23262e);
+  padding: 0 4px;
+  border-radius: 4px;
+  line-height: 15px;
+}
+.frow.undef label { color: var(--muted, #8b929f); }
+
+/* 开关 */
+.sw { position: relative; display: inline-block; width: 38px; height: 21px; cursor: pointer; }
+.sw input { position: absolute; opacity: 0; width: 0; height: 0; }
+.sw .track {
+  position: absolute;
+  inset: 0;
+  background: #2a2e38;
+  border-radius: 21px;
+  transition: .18s;
+}
+.sw .track::after {
+  content: '';
+  position: absolute;
+  width: 15px; height: 15px;
+  left: 3px; top: 3px;
+  background: #9aa1ad;
+  border-radius: 50%;
+  transition: .18s;
+}
+.sw input:checked + .track { background: rgba(52,199,123,.28); }
+.sw input:checked + .track::after { left: 20px; background: var(--ok, #34c77b); }
+.sw input:focus-visible + .track { box-shadow: 0 0 0 3px rgba(77,124,255,.25); }
+
+@media (max-width: 900px) {
+  .fgrid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 760px) {
+  .frow { grid-template-columns: 1fr; gap: 6px; }
+  .fdesc { padding-left: 0; }
+  .fgroup { padding: 14px 12px 4px; }
+}
+
+/* ==== 配置页布局补充 ==== */
+#yaml { height: calc(100vh - 300px); min-height: 440px; }
+.frow label { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
+.frow label > span { flex-shrink: 0; }
+.fctl .unit:last-child { margin-left: 2px; color: #5b6270; }

@@ -29,15 +29,28 @@
     <div class="row">
       <span class="msg" id="msg"></span>
       <button class="btn-ghost" id="btnReload">重新加载</button>
-      <button id="btnSave">校验并保存</button>
+      <button id="btnSave">保存</button>
     </div>
   </div>
 
-  <p class="hint">在线编辑 <code>config.yaml</code>。保存前做完整校验（解析 + 字段语义），任一失败不落盘、不部分生效。
-  冷字段（监听地址/端口、TLS、日志、指标、<code>max_conn</code>、<code>node_name</code>、<code>upstream_timeout_ms</code>、<code>assets_dir</code>）写入后需重启进程才生效。</p>
+  <div class="subtabs">
+    <button class="subtab active" data-view="form">结构化</button>
+    <button class="subtab" data-view="yaml">YAML</button>
+    <span class="dirty" id="dirty"></span>
+  </div>
 
-  <div class="card">
-    <textarea id="yaml" spellcheck="false" placeholder="加载中…"></textarea>
+  <div id="paneForm" class="pane">
+    <p class="hint">常用字段在这里改，保存前做完整校验（解析 + 字段语义），任一失败不落盘、不部分生效。
+    标 <span class="cold">需重启</span> 的字段写入后要重启进程才生效。表单只替换目标行，注释与顺序原样保留。</p>
+    <div id="formBody"></div>
+    <p class="hint" id="readonlyHint"></p>
+  </div>
+
+  <div id="paneYaml" class="pane" hidden>
+    <p class="hint">完整 <code>config.yaml</code>。规则、用户、域名分组等列表结构在这里编辑，从 YAML 切回结构化视图会重新解析。</p>
+    <div class="card">
+      <textarea id="yaml" spellcheck="false" placeholder="加载中…"></textarea>
+    </div>
   </div>
 </main>
 <script src="/ui/app.js"></script>

@@ -30,6 +30,190 @@ function fmtDur(secs) {
   return s + ' 秒';
 }
 
+/* ================= YAML 行级工具 =================
+ * 目标：表单改值只替换目标行，注释、字段顺序、其它行原样保留。
+ * 不支持 flow 风格与多行字符串的写入，遇到就回退到 YAML 视图提示。
+ */
+
+function yamlVal(s) {
+  if (s === 'null' || s === '~') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (/^-?\d+$/.test(s)) return parseInt(s, 10);
+  if (/^-?\d*\.\d+$/.test(s)) return parseFloat(s);
+  if (s.length >= 2 && s.charAt(0) === "'" && s.charAt(s.length - 1) === "'")
+    return s.slice(1, -1).replace(/''/g, "'");
+  if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+    try { return JSON.parse(s); } catch (e) { return s.slice(1, -1); }
+  }
+  return s;
+}
+
+/* 扫描标量行，返回 path -> {line, indent, key, parent, value, comment} */
+function yamlScan(text) {
+  const lines = String(text).split('\n');
+  const map = Object.create(null);
+  const stack = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const t = line.trim();
+    if (!t || t.charAt(0) === '#') continue;
+    if (t.charAt(0) === '-') {
+      const ind = line.length - line.replace(/^\s+/, '').length;
+      while (stack.length && stack[stack.length - 1].indent >= ind) stack.pop();
+      stack.push({ indent: ind, key: '__list__' });
+      continue;
+    }
+    const m = /^(\s*)([A-Za-z0-9_.\-]+):[ \t]*(.*)$/.exec(line);
+    if (!m) continue;
+    const indent = m[1].length;
+    const key = m[2];
+    let rest = m[3] || '';
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const path = stack.map(function (s) { return s.key; }).concat(key).join('.');
+
+    let val = rest, comment = '';
+    if (rest.charAt(0) !== '"' && rest.charAt(0) !== "'") {
+      const ci = rest.indexOf(' #');
+      if (ci >= 0) { val = rest.slice(0, ci); comment = rest.slice(ci); }
+    }
+    val = val.trim();
+
+    if (val === '') {
+      stack.push({ indent: indent, key: key });
+      map[path] = { line: i, indent: indent, key: key, parent: true };
+    } else {
+      map[path] = {
+        line: i, indent: indent, key: key, parent: false,
+        value: yamlVal(val), comment: comment, flow: /^[\[{]/.test(val)
+      };
+    }
+  }
+  return map;
+}
+
+function yamlFmtStr(s) {
+  s = String(s == null ? '' : s);
+  if (s === '') return 'null';
+  const needQuote =
+    /^(true|false|null|~|yes|no|on|off)$/i.test(s) ||
+    /^-?\d+(\.\d+)?$/.test(s) ||
+    /^\s|\s$/.test(s) ||
+    /[:#\[\]{}&*!|>'"%@`,]/.test(s) ||
+    s.charAt(0) === '-';
+  if (!needQuote) return s;
+  return "'" + s.replace(/'/g, "''") + "'";
+}
+
+function yamlBody(type, v) {
+  if (type === 'bool') return v ? 'true' : 'false';
+  if (type === 'num') {
+    const n = Number(v);
+    return isFinite(n) ? String(n) : '0';
+  }
+  return yamlFmtStr(v);
+}
+
+/* 已有字段：整行替换（保留缩进与行尾注释） */
+function yamlSet(text, path, type, v) {
+  const map = yamlScan(text);
+  const e = map[path];
+  if (!e || e.parent) return null;
+  if (e.flow) return null;
+  const lines = String(text).split('\n');
+  lines[e.line] = ' '.repeat(e.indent) + e.key + ': ' + yamlBody(type, v) + (e.comment || '');
+  return lines.join('\n');
+}
+
+/* 缺失字段：插到父节点子块末尾 */
+function yamlInsert(text, path, type, v) {
+  const lines = String(text).split('\n');
+  const parts = String(path).split('.');
+  const key = parts.pop();
+  const parentPath = parts.join('.');
+  const map = yamlScan(text);
+  const p = map[parentPath];
+  if (!p || !p.parent) return null;
+
+  let end = p.line + 1;
+  let childIndent = -1;
+  for (let i = p.line + 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln.trim()) continue;
+    const ind = ln.length - ln.replace(/^\s+/, '').length;
+    if (ind <= p.indent) break;
+    if (childIndent < 0) childIndent = ind;
+    end = i + 1;
+  }
+  if (childIndent < 0) childIndent = p.indent + 2;
+  lines.splice(end, 0, ' '.repeat(childIndent) + key + ': ' + yamlBody(type, v));
+  return lines.join('\n');
+}
+
+/* ================= 结构化表单 schema ================= */
+
+const CFG_SCHEMA = [
+  {
+    title: '服务与监听', fields: [
+      { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
+      { k: 'proxy_server.node_name', label: '节点名', type: 'str', cold: true, desc: '会带进错误信息，便于定位是哪份配置' },
+      { k: 'proxy_server.bind_address', label: '监听地址', type: 'str', cold: true, desc: '0.0.0.0 对外提供接入，127.0.0.1 只给本机' },
+      { k: 'proxy_server.bind_port', label: '监听端口', type: 'num', cold: true },
+      { k: 'proxy_server.max_conn', label: '最大连接数', type: 'num', cold: true, desc: '0 表示不限制' },
+      { k: 'proxy_server.upstream_timeout_ms', label: '上游建连超时', type: 'num', cold: true, unit: 'ms' },
+      { k: 'proxy_server.failover_switch_back_secs', label: '降级后回切', type: 'num', cold: true, unit: '秒', desc: '0 表示永不回切' }
+    ]
+  },
+  {
+    title: '入口协议', fields: [
+      { k: 'proxy_server.http_proxy_enable', label: 'HTTP 代理', type: 'bool' },
+      { k: 'proxy_server.https_proxy_enable', label: 'HTTPS CONNECT', type: 'bool' },
+      { k: 'proxy_server.socks5_proxy_enable', label: 'SOCKS5 代理', type: 'bool' },
+      { k: 'proxy_server.no_tls_enable', label: '明文监听', type: 'bool', cold: true },
+      { k: 'proxy_server.ws_proxy.enable', label: 'WS 接入端点', type: 'bool' },
+      { k: 'proxy_server.ws_proxy.path', label: 'WS 路径', type: 'str' },
+      { k: 'proxy_server.ws_proxy.rate_limit_per_minute', label: 'WS 限速', type: 'num', unit: '次/分', desc: '按客户端 IP，0 表示不限制' }
+    ]
+  },
+  {
+    title: 'Web UI 与 TLS', fields: [
+      { k: 'proxy_server.web_ui.enable', label: '启用 Web UI', type: 'bool' },
+      { k: 'proxy_server.web_ui.path', label: 'UI 路径', type: 'str' },
+      { k: 'proxy_server.web_ui.assets_dir', label: '外置资源目录', type: 'str', cold: true, desc: '留空则用编译期内嵌版本' },
+      { k: 'proxy_server.tls_enable', label: '启用 TLS', type: 'bool', cold: true },
+      { k: 'proxy_server.tls_cert_file', label: '证书文件', type: 'str', cold: true },
+      { k: 'proxy_server.tls_key_file', label: '私钥文件', type: 'str', cold: true },
+      { k: 'proxy_server.tls_bind_port', label: 'TLS 端口', type: 'num', cold: true, desc: '留空默认监听端口 +1' }
+    ]
+  },
+  {
+    title: '访问控制', fields: [
+      { k: 'proxy_server.allow_anonymous', label: '允许匿名', type: 'bool', desc: '仅在可信内网开启' },
+      { k: 'proxy_server.allow_direct_access', label: '允许直连兜底', type: 'bool', desc: '未命中规则时是否放行直连' },
+      { k: 'proxy_server.direct_access_mode', label: '直连模式', type: 'enum', opts: ['white', 'black'], desc: '白名单放行所列目标，黑名单拦截所列目标' }
+    ]
+  },
+  {
+    title: '可观测性', fields: [
+      { k: 'proxy_server.metrics_enable', label: '指标采集', type: 'bool', cold: true },
+      { k: 'proxy_server.prometheus_enable', label: 'Prometheus 导出', type: 'bool', cold: true, desc: '依赖指标采集' },
+      { k: 'proxy_server.metrics_path', label: '指标路径', type: 'str', cold: true },
+      { k: 'proxy_server.healthz_enable', label: '健康检查', type: 'bool', cold: true },
+      { k: 'proxy_server.healthz_path', label: '健康检查路径', type: 'str', cold: true }
+    ]
+  },
+  {
+    title: '日志', fields: [
+      { k: 'proxy_server.log.enable', label: '落盘日志', type: 'bool', cold: true, desc: '关闭后只保留 stderr 关键事件' },
+      { k: 'proxy_server.log.level', label: '级别', type: 'enum', opts: ['trace', 'debug', 'info', 'warn', 'error'], cold: true },
+      { k: 'proxy_server.log.path', label: '文件路径', type: 'str', cold: true },
+      { k: 'proxy_server.log.encoding', label: '格式', type: 'enum', opts: ['json', 'text'], cold: true },
+      { k: 'proxy_server.log.rolling', label: '滚动', type: 'enum', opts: ['never', 'minutely', 'hourly', 'daily'], cold: true },
+      { k: 'proxy_server.log.max_files', label: '保留份数', type: 'num', cold: true }
+    ]
+  }
+];
+
 /* ---------------- 概览 ---------------- */
 function initOverview() {
   let prev = null;
@@ -103,52 +287,182 @@ function initOverview() {
   });
 }
 
-/* ---------------- 配置 ---------------- */
+/* ---------------- 配置：结构化表单 + YAML ---------------- */
 function initConfig() {
   const ta = document.getElementById('yaml');
   const msg = document.getElementById('msg');
+  const formBody = document.getElementById('formBody');
+  const dirtyEl = document.getElementById('dirty');
+  const btnSave = document.getElementById('btnSave');
+  let yamlText = '';
+  let dirty = false;
 
   function setMsg(text, ok) {
     msg.textContent = text;
     msg.className = 'msg ' + (ok ? 'ok' : 'err');
   }
 
+  function markDirty(v) {
+    dirty = v;
+    dirtyEl.textContent = v ? '有未保存修改' : '';
+    btnSave.classList.toggle('accent', v);
+  }
+
+  function fieldInput(f, e, map) {
+    const known = map[f.k] && !map[f.k].parent;
+    const v = known ? map[f.k].value : null;
+    const id = 'f_' + f.k.replace(/\./g, '_');
+    let control = '';
+    if (f.type === 'bool') {
+      control = '<label class="sw"><input type="checkbox" id="' + id + '" data-k="' + esc(f.k) +
+        '" data-type="bool"' + (v === true ? ' checked' : '') + '><span class="track"></span></label>';
+    } else if (f.type === 'num') {
+      control = '<input type="number" id="' + id + '" data-k="' + esc(f.k) + '" data-type="num" value="' +
+        (v === null || v === undefined ? '' : esc(v)) + '">';
+    } else if (f.type === 'enum') {
+      control = '<select id="' + id + '" data-k="' + esc(f.k) + '" data-type="str">' +
+        f.opts.map(function (o) {
+          return '<option value="' + esc(o) + '"' + (String(v) === o ? ' selected' : '') + '>' + esc(o) + '</option>';
+        }).join('') + '</select>';
+    } else {
+      control = '<input type="text" id="' + id + '" data-k="' + esc(f.k) + '" data-type="str" value="' +
+        (v === null || v === undefined ? '' : esc(v)) + '"' + (v === null ? ' placeholder="未设置（null）"' : '') + '>';
+    }
+    return '<div class="frow' + (known ? '' : ' undef') + '">' +
+      '<label for="' + id + '">' + esc(f.label) +
+      (f.cold ? '<span class="cold">需重启</span>' : '') +
+      '</label>' +
+      '<div class="fctl">' + control +
+      (f.unit ? '<span class="unit">' + esc(f.unit) + '</span>' : '') +
+      (known ? '' : '<span class="unit">未写入</span>') +
+      '</div>' +
+      (f.desc ? '<div class="fdesc">' + esc(f.desc) + '</div>' : '') +
+      '</div>';
+  }
+
+  function renderForm() {
+    const map = yamlScan(yamlText);
+    let html = '';
+    CFG_SCHEMA.forEach(function (g) {
+      html += '<section class="fgroup"><h3>' + esc(g.title) + '</h3><div class="fgrid">';
+      g.fields.forEach(function (f) { html += fieldInput(f, null, map); });
+      html += '</div></section>';
+    });
+    formBody.innerHTML = html;
+
+    // 只读区块提示
+    const counts = [];
+    const lines = yamlText.split('\n');
+    let cur = '';
+    const seen = Object.create(null);
+    lines.forEach(function (ln) {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*):/.exec(ln);
+      if (m) cur = m[1];
+      if (/^\s*-\s+name:/.test(ln) && cur) seen[cur] = (seen[cur] || 0) + 1;
+    });
+    if (seen.users) counts.push('用户 ' + seen.users + ' 个');
+    if (seen.rules) counts.push('规则 ' + seen.rules + ' 条');
+    if (seen.dns_domains) counts.push('域名分组 ' + seen.dns_domains + ' 个');
+    document.getElementById('readonlyHint').innerHTML = counts.length
+      ? '列表结构（' + counts.join('、') + '）不在表单里编辑，请切到 YAML 视图；直连白/黑名单同理。'
+      : '';
+  }
+
+  function applyChange(k, type, val, undef) {
+    const next = undef ? yamlInsert(yamlText, k, type, val) : yamlSet(yamlText, k, type, val);
+    if (next === null) {
+      setMsg('该字段是列表或 flow 写法，请在 YAML 视图修改', false);
+      return false;
+    }
+    yamlText = next;
+    ta.value = yamlText;
+    markDirty(true);
+    setMsg('', true);
+    if (undef) renderForm();
+    return true;
+  }
+
+  formBody.addEventListener('change', function (e) {
+    const t = e.target;
+    if (!t.dataset || !t.dataset.k) return;
+    const k = t.dataset.k;
+    const type = t.dataset.type;
+    const undef = t.closest('.frow') && t.closest('.frow').classList.contains('undef');
+    let val;
+    if (type === 'bool') val = t.checked;
+    else if (type === 'num') val = t.value === '' ? 0 : Number(t.value);
+    else val = t.value;
+    applyChange(k, type, val, undef);
+  });
+
   async function load() {
     ta.value = '加载中…';
     try {
       const d = await api('/ui/api/config');
-      ta.value = d.yaml || '';
+      yamlText = d.yaml || '';
+      ta.value = yamlText;
+      renderForm();
+      markDirty(false);
       setMsg('', true);
     } catch (e) {
+      yamlText = '';
       ta.value = '';
       setMsg('读取失败：' + e.message, false);
     }
   }
 
   async function save() {
-    const btn = document.getElementById('btnSave');
-    btn.disabled = true;
+    btnSave.disabled = true;
     setMsg('校验中…', true);
     try {
       const d = await api('/ui/api/config', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ yaml: ta.value })
+        body: JSON.stringify({ yaml: yamlText })
       });
-      if (d.ok) setMsg('已保存并生效' + (d.restart_required ? '（部分字段需重启）' : ''), true);
-      else setMsg(d.error || '保存失败', false);
+      if (d.ok) {
+        setMsg('已保存' + (d.restart_required ? '，部分字段需重启进程生效' : ''), true);
+        markDirty(false);
+        await load();
+        markDirty(false);
+      } else {
+        setMsg(d.error || '保存失败', false);
+      }
     } catch (e) {
       setMsg('保存失败：' + e.message, false);
     } finally {
-      btn.disabled = false;
+      btnSave.disabled = false;
     }
   }
 
-  document.getElementById('btnSave').addEventListener('click', save);
-  document.getElementById('btnReload').addEventListener('click', load);
+  // 视图切换
+  document.querySelectorAll('.subtab').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.subtab').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      const v = btn.dataset.view;
+      document.getElementById('paneForm').hidden = v !== 'form';
+      document.getElementById('paneYaml').hidden = v !== 'yaml';
+      if (v === 'form') {
+        // 从 YAML 切回：以文本为准重新解析
+        yamlText = ta.value;
+        renderForm();
+      } else {
+        ta.value = yamlText;
+      }
+    });
+  });
+
+  ta.addEventListener('input', function () { yamlText = ta.value; markDirty(true); });
   ta.addEventListener('keydown', function (e) {
     if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save(); }
   });
+  btnSave.addEventListener('click', save);
+  document.getElementById('btnReload').addEventListener('click', function () {
+    if (dirty && !confirm('有未保存的修改，确定重新加载？')) return;
+    load();
+  });
+
   load();
 }
 

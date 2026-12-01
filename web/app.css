@@ -450,5 +450,62 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
   .btn-zone{width:100%}
 }
 
+/* 规则表（config.rules）编辑器 */
+.subhead{
+  display:flex;align-items:baseline;gap:9px;
+  margin:20px 0 10px;font-size:13px;font-weight:600;color:#cbd5e6;letter-spacing:.2px;
+}
+.subhead em{
+  font-style:normal;font-weight:400;font-size:11.5px;
+  color:var(--muted2);font-family:var(--mono);
+}
+.rblock{
+  border:1px solid var(--border);border-radius:12px;
+  background:rgba(8,10,15,.42);overflow:hidden;margin-bottom:6px;
+}
+.rblock .rb-head{border-bottom:1px solid var(--border)}
+.rblock .rb-empty{padding:16px;font-size:12.5px;color:var(--muted2)}
+.btn-mini{
+  padding:5px 11px;font-size:12px;border-radius:8px;cursor:pointer;
+  border:1px solid rgba(120,170,255,.35);background:rgba(91,140,255,.14);
+  color:#cfe0ff;font-family:inherit;transition:.15s;white-space:nowrap;
+}
+.btn-mini:hover{background:rgba(91,140,255,.26);border-color:rgba(120,170,255,.55)}
+.btn-mini.danger{background:rgba(239,68,68,.1);border-color:rgba(239,68,68,.3);color:#fca5a5}
+.btn-mini.danger:hover{background:rgba(239,68,68,.2);border-color:rgba(239,68,68,.5)}
+.rule{padding:14px 16px;border-bottom:1px solid rgba(255,255,255,.05)}
+.rule:last-child{border-bottom:0}
+.rule:hover{background:rgba(255,255,255,.014)}
+.rule-hd{display:flex;align-items:center;gap:10px}
+.rule-idx{font-family:var(--mono);font-size:11.5px;color:var(--muted2);min-width:20px}
+.rule-n{font-size:11.5px;color:var(--muted2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.rblock input,.rblock textarea{
+  width:100%;background:rgba(0,0,0,.34);border:1px solid var(--border);
+  border-radius:8px;padding:8px 10px;color:var(--text);font-size:12.5px;
+  outline:none;transition:border-color .15s,box-shadow .15s;
+}
+.rblock input:focus,.rblock textarea:focus{
+  border-color:rgba(91,140,255,.6);box-shadow:0 0 0 3px rgba(91,140,255,.12);
+}
+.rule-name{flex:1 1 auto;min-width:0;max-width:300px}
+.rf{display:block;margin-top:10px}
+.rf > span{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--muted);margin-bottom:6px}
+.rf em{font-style:normal;font-size:11.5px;color:var(--muted2)}
+.rf textarea{resize:vertical;line-height:1.65}
+.rule-more{margin-top:10px}
+.rule-more summary{
+  cursor:pointer;font-size:12px;color:var(--muted2);user-select:none;
+  padding:4px 0;list-style:none;transition:color .15s;
+}
+.rule-more summary::-webkit-details-marker{display:none}
+.rule-more summary::before{content:"▸ ";display:inline-block;transition:transform .15s}
+.rule-more[open] summary::before{content:"▾ "}
+.rule-more summary:hover{color:var(--muted)}
+.rule-more textarea{margin-top:8px}
+@media(max-width:760px){
+  .rule-hd{flex-wrap:wrap}
+  .rule-name{max-width:none;flex:1 1 60%}
+}
+
 /* hidden 必须真的隐藏（按钮自带 display 会覆盖属性） */
 [hidden]{display:none!important}

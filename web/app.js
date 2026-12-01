@@ -196,7 +196,7 @@ const ZONES = [
     title: '上游规则',
     badge: '立即生效',
     badgeClass: 'live',
-    desc: '入口协议、Web UI、访问控制与直连策略。保存后直接热替换运行中的配置，不需要重启。',
+    desc: '规则表、入口协议、Web UI、访问控制与直连策略。保存后直接热替换运行中的配置，不需要重启。',
     fields: [
       { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
       { k: 'proxy_server.http_proxy_enable', label: 'HTTP 代理', type: 'bool' },
@@ -417,65 +417,212 @@ function initConfig() {
       '</div>';
   }
 
-  function ruleBrief(text) {
-    const lines = text.split('\n');
-    let inRules = false, baseInd = -1, cur = null;
-    const out = [];
+  /* ---- 规则表（config.rules）结构化编辑 ----
+   * 只做文本级改写：命中哪条规则就只重写那一条，其它条目、注释、其它段落原样保留。
+   */
+  const rulesState = { start: -1, end: 0, indent: 2, inline: '', items: [] };
+
+  function yamlScalar(s) {
+    s = String(s == null ? '' : s);
+    if (!s) return '""';
+    if (/^[-?:,\[\]{}#&*!|>'"%@`]/.test(s) || /^\s|\s$/.test(s) ||
+        /:\s/.test(s) || / #/.test(s) || /[\n\r\t]/.test(s)) {
+      return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+    }
+    return s;
+  }
+
+  function unq(s) {
+    s = String(s == null ? '' : s).trim();
+    if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+      try { return JSON.parse(s); } catch (e) { return s.slice(1, -1); }
+    }
+    if (s.length >= 2 && s.charAt(0) === "'" && s.charAt(s.length - 1) === "'") {
+      return s.slice(1, -1).replace(/''/g, "'");
+    }
+    return s;
+  }
+
+  function parseRules(text) {
+    const lines = String(text == null ? '' : text).split('\n');
+    const st = { start: -1, end: 0, indent: 2, inline: '', items: [], lines: lines };
+    let start = -1;
     for (let i = 0; i < lines.length; i++) {
+      const m = /^(\s*)rules:\s*(.*)$/.exec(lines[i]);
+      if (m) { start = i; st.indent = m[1].length; st.inline = m[2].trim(); break; }
+    }
+    if (start < 0) return st;
+    st.start = start;
+    let last = start;
+    for (let i = start + 1; i < lines.length; i++) {
       const ln = lines[i];
-      if (!inRules) {
-        if (/^\s*rules:\s*$/.test(ln)) {
-          inRules = true;
-          baseInd = ln.length - ln.replace(/^\s+/, '').length;
-        }
+      if (!ln.trim()) continue;
+      const ind = ln.length - ln.replace(/^\s+/, '').length;
+      const isItem = /^-/.test(ln.trim());
+      if (ind < st.indent || (ind === st.indent && !isItem)) break;
+      last = i;
+    }
+    st.end = last + 1;
+
+    let cur = null, itemInd = -1;
+    for (let i = start + 1; i < st.end; i++) {
+      const ln = lines[i];
+      const t = ln.trim();
+      if (!t || t.charAt(0) === '#') {
+        if (cur) { cur.raw.push(ln); cur.extra.push(ln); }
         continue;
       }
-      if (!ln.trim() || /^\s*#/.test(ln)) continue;
       const ind = ln.length - ln.replace(/^\s+/, '').length;
-      const t = ln.trim();
-      if (ind <= baseInd && !/^-/.test(t)) { inRules = false; continue; }
-      let m;
-      if ((m = /^-\s+name:\s*(.*)$/.exec(t))) {
-        if (cur) out.push(cur);
-        cur = { name: m[1].replace(/^['"]|['"]$/g, ''), target: '', domains: '' };
-      } else if (cur && (m = /^target:\s*(.*)$/.exec(t))) {
-        cur.target = m[1].replace(/^['"]|['"]$/g, '');
-      } else if (cur && (m = /^domains:\s*(.*)$/.exec(t))) {
-        cur.domains = m[1].replace(/^['"]|['"]$/g, '');
+      if (/^-(\s|$)/.test(t) && (itemInd < 0 || ind <= itemInd)) {
+        if (cur) st.items.push(cur);
+        itemInd = ind;
+        cur = { ind: ind, name: '', target: '', domains: '', extra: [], raw: [ln], dirty: false };
+        const nm = /^-\s*name:\s*(.*)$/.exec(t);
+        if (nm) cur.name = unq(nm[1]);
+        continue;
+      }
+      if (!cur) continue;
+      cur.raw.push(ln);
+      const fm = /^([A-Za-z0-9_.-]+):\s?(.*)$/.exec(t);
+      if (fm && ind === itemInd + 2) {
+        const k = fm[1], v = fm[2];
+        if (k === 'name') cur.name = unq(v);
+        else if (k === 'target') cur.target = unq(v);
+        else if (k === 'domains') cur.domains = unq(v);
+        else cur.extra.push(ln.slice(itemInd + 2));
+      } else {
+        const keep = Math.max(0, Math.min(ind, itemInd + 2));
+        cur.extra.push(ln.slice(keep));
       }
     }
-    if (cur) out.push(cur);
+    if (cur) st.items.push(cur);
+    return st;
+  }
+
+  function rulesToText(st) {
+    const base = ' '.repeat(st.indent);
+    if (!st.items.length) return [base + 'rules: []'];
+    const out = [base + 'rules:'];
+    st.items.forEach(function (it) {
+      if (!it.dirty && it.raw.length) { Array.prototype.push.apply(out, it.raw); return; }
+      const ind = ' '.repeat(it.ind);
+      const fld = ' '.repeat(it.ind + 2);
+      out.push(ind + '- name: ' + yamlScalar(it.name));
+      if (it.target) out.push(fld + 'target: ' + yamlScalar(it.target));
+      if (it.domains) out.push(fld + 'domains: ' + yamlScalar(it.domains));
+      it.extra.forEach(function (l) { out.push(l === '' ? '' : fld + l); });
+    });
     return out;
   }
 
-  function rulesBlock() {
-    const rs = ruleBrief(yamlText);
-    const root = window.PXY_UI_ROOT || '';
-    let h = '<div class="rules-brief"><div class="rb-head"><span>规则表共 <b>' + rs.length +
-      '</b> 条</span><a href="' + root + '/rules">去规则管理 →</a></div>';
-    if (!rs.length) {
-      h += '<div class="rb-empty">暂无规则，到规则管理里添加</div>';
-    } else {
-      h += rs.map(function (r) {
-        const n = r.domains ? r.domains.split(',').filter(function (x) { return x.trim(); }).length : 0;
-        return '<div class="rb-item"><span class="rb-name">' + esc(r.name) + '</span>' +
-          '<span class="rb-target mono">' + esc(r.target || '—') + '</span>' +
-          '<span class="rb-count">' + n + ' 个域名/网段</span></div>';
-      }).join('');
+  function syncRules() {
+    const st = rulesState;
+    if (st.start < 0) return;
+    const lines = String(yamlText).split('\n');
+    const next = lines.slice(0, st.start).concat(rulesToText(st), lines.slice(st.end)).join('\n');
+    if (next === yamlText) return;
+    yamlText = next;
+    ta.value = yamlText;
+    markDirty(true);
+    const re = parseRules(yamlText);
+    st.start = re.start; st.end = re.end; st.indent = re.indent; st.inline = re.inline;
+  }
+
+  function rulesEditor() {
+    const st = rulesState, items = st.items || [];
+    let h = '<div class="rblock"><div class="rb-head"><span>规则表 · <b>' + items.length +
+      '</b> 条</span><button type="button" class="btn-mini" data-act="rule-add">+ 新增规则</button></div>';
+    if (!items.length) {
+      h += '<div class="rb-empty">暂无规则。命中的域名/网段走上游隧道，未命中按直连策略处理。</div>';
     }
+    items.forEach(function (it, i) {
+      const dm = String(it.domains || '').split(',')
+        .map(function (x) { return x.trim(); }).filter(Boolean);
+      h += '<div class="rule">' +
+        '<div class="rule-hd"><span class="rule-idx">#' + (i + 1) + '</span>' +
+        '<input class="rule-name mono" data-ri="' + i + '" data-f="name" value="' + esc(it.name) +
+        '" placeholder="规则名，如 outer">' +
+        '<span class="rule-n">' + dm.length + ' 项</span>' +
+        '<button type="button" class="btn-mini danger" data-act="rule-del" data-ri="' + i + '">删除</button></div>' +
+        '<label class="rf"><span>上游地址 target</span>' +
+        '<input class="mono" data-ri="' + i + '" data-f="target" value="' + esc(it.target) +
+        '" placeholder="wss://host/ws?token=...&amp;proxy={domain}"></label>' +
+        '<label class="rf"><span>隧道域名 / 网段<em>一行一个，支持 *.example.com、CIDR、单 IP</em></span>' +
+        '<textarea class="mono" rows="4" data-ri="' + i + '" data-f="domains" placeholder="*.github.com&#10;10.0.0.0/8">' +
+        esc(dm.join('\n')) + '</textarea></label>' +
+        '<details class="rule-more"><summary>更多字段 · headers / websocket-tunnel / wss-ech</summary>' +
+        '<textarea class="mono" rows="6" data-ri="' + i + '" data-f="extra">' +
+        esc((it.extra || []).join('\n')) + '</textarea></details>' +
+        '</div>';
+    });
     return h + '</div>';
+  }
+
+  function onRuleInput(e) {
+    const t = e.target;
+    if (!t || !t.dataset || t.dataset.f == null || t.dataset.ri == null) return;
+    const it = rulesState.items[Number(t.dataset.ri)];
+    if (!it) return;
+    const f = t.dataset.f;
+    if (f === 'domains') {
+      it.domains = t.value.split('\n').map(function (x) { return x.trim(); })
+        .filter(Boolean).join(',');
+    } else if (f === 'extra') {
+      it.extra = t.value.split('\n');
+    } else {
+      it[f] = t.value;
+    }
+    it.dirty = true;
+    syncRules();
+    if (f === 'domains' && t.closest) {
+      const card = t.closest('.rule');
+      const n = card ? card.querySelector('.rule-n') : null;
+      if (n) n.textContent = it.domains.split(',').filter(Boolean).length + ' 项';
+    }
+  }
+
+  function onRuleClick(e) {
+    const b = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act !== 'rule-add' && act !== 'rule-del') return;
+    e.preventDefault();
+    if (act === 'rule-add') {
+      const ind = rulesState.items.length ? rulesState.items[0].ind : rulesState.indent;
+      rulesState.items.push({ ind: ind, name: '', target: '', domains: '', extra: [], raw: [], dirty: true });
+      syncRules();
+      renderForm();
+      const cards = formBody.querySelectorAll('.rule');
+      const last = cards[cards.length - 1];
+      if (last) { const inp = last.querySelector('.rule-name'); if (inp) inp.focus(); }
+    } else {
+      const i = Number(b.dataset.ri);
+      const name = (rulesState.items[i] || {}).name || '#' + (i + 1);
+      if (!confirm('删除规则「' + name + '」？')) return;
+      rulesState.items.splice(i, 1);
+      syncRules();
+      renderForm();
+    }
   }
 
   function renderForm() {
     const map = yamlScan(yamlText);
+    const rs = parseRules(yamlText);
+    rulesState.start = rs.start; rulesState.end = rs.end;
+    rulesState.indent = rs.indent; rulesState.inline = rs.inline;
+    rulesState.items = rs.items;
     let html = '';
     ZONES.forEach(function (z) {
       html += '<section class="zone"><div class="zone-head"><h3>' + esc(z.title) +
         '</h3><span class="zone-badge ' + z.badgeClass + '">' + esc(z.badge) + '</span></div>' +
-        '<p class="zone-desc">' + esc(z.desc) + '</p><div class="fgrid">';
+        '<p class="zone-desc">' + esc(z.desc) + '</p>';
+      if (z.id === 'upstream') {
+        html += '<h4 class="subhead">规则表<em>config.rules</em></h4>' + rulesEditor() +
+          '<h4 class="subhead">接入与访问控制<em>proxy_server</em></h4>';
+      }
+      html += '<div class="fgrid">';
       z.fields.forEach(function (f) { html += fieldInput(f, null, map); });
       html += '</div>';
-      if (z.id === 'upstream') html += rulesBlock();
       html += '<div class="zone-foot"><span class="zone-msg" id="zmsg_' + z.id + '"></span>' +
         '<button class="btn-zone" data-zone="' + z.id + '">保存' + esc(z.title) + '</button></div></section>';
     });
@@ -494,7 +641,7 @@ function initConfig() {
     if (seen.users) counts.push('用户 ' + seen.users + ' 个');
     if (seen.dns_domains) counts.push('域名分组 ' + seen.dns_domains + ' 个');
     document.getElementById('readonlyHint').innerHTML = counts.length
-      ? '列表结构（' + counts.join('、') + '）与规则的上游地址不在表单里编辑，请切到 YAML 视图或规则管理。'
+      ? '用户与域名分组这类列表结构不在表单里编辑，请切到 YAML 视图或用户／域名管理。'
       : '';
   }
 
@@ -511,6 +658,9 @@ function initConfig() {
     if (undef) renderForm();
     return true;
   }
+
+  formBody.addEventListener('input', onRuleInput);
+  formBody.addEventListener('click', onRuleClick);
 
   formBody.addEventListener('click', function (e) {
     const b = e.target.closest ? e.target.closest('.btn-zone') : null;

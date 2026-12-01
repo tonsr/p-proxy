@@ -14,6 +14,7 @@
   document.head.appendChild(b);
 })();
 </script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%2314171f%22/%3E%3Cpath d=%22M8 22l6-12 5 8 5-6%22 stroke=%22%2335d6f2%22 stroke-width=%222.5%22 fill=%22none%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
 </head>
 <body data-page="overview">
@@ -40,10 +41,24 @@
   </div>
 
   <section class="grid">
-    <div class="stat"><div class="k">活跃连接</div><div class="v" id="sActive">–</div></div>
-    <div class="stat"><div class="k">下行速率</div><div class="v" id="sDown">–</div></div>
-    <div class="stat"><div class="k">上行速率</div><div class="v" id="sUp">–</div></div>
-    <div class="stat"><div class="k">累计流量 下行 / 上行</div><div class="v sm" id="sTotal">–</div></div>
+    <div class="stat a-cyan"><div class="k">活跃连接</div><div class="v" id="sActive">–</div></div>
+    <div class="stat a-blue"><div class="k">下行速率</div><div class="v" id="sDown">–</div></div>
+    <div class="stat a-violet"><div class="k">上行速率</div><div class="v" id="sUp">–</div></div>
+    <div class="stat a-green"><div class="k">累计流量 下行 / 上行</div><div class="v sm" id="sTotal">–</div></div>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-head">
+      <h2>实时吞吐 <span class="muted">最近 2 分钟</span></h2>
+      <div class="legend">
+        <span class="lg down"><i></i>下行 <b id="cDown">–</b></span>
+        <span class="lg up"><i></i>上行 <b id="cUp">–</b></span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <svg id="spark" viewBox="0 0 1000 172" preserveAspectRatio="none"></svg>
+      <div class="chart-empty" id="chartEmpty">采集中…</div>
+    </div>
   </section>
 
   <section class="card">

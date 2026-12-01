@@ -221,6 +221,83 @@ const CFG_SCHEMA = [
   }
 ];
 
+/* ---------------- 吞吐曲线 ---------------- */
+const sparkHist = { down: [], up: [] };
+const SPARK_POINTS = 60;
+
+function pushHist(down, up) {
+  sparkHist.down.push(down);
+  sparkHist.up.push(up);
+  while (sparkHist.down.length > SPARK_POINTS) {
+    sparkHist.down.shift();
+    sparkHist.up.shift();
+  }
+  drawSpark();
+}
+
+/* 中点二次贝塞尔，折线也能顺滑 */
+function smoothD(pts) {
+  if (!pts.length) return '';
+  const f = (n) => Number(n).toFixed(1);
+  if (pts.length === 1) return 'M' + f(pts[0][0]) + ',' + f(pts[0][1]);
+  let d = 'M' + f(pts[0][0]) + ',' + f(pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const xc = (pts[i][0] + pts[i + 1][0]) / 2;
+    const yc = (pts[i][1] + pts[i + 1][1]) / 2;
+    d += ' Q' + f(pts[i][0]) + ',' + f(pts[i][1]) + ' ' + f(xc) + ',' + f(yc);
+  }
+  const last = pts[pts.length - 1];
+  d += ' L' + f(last[0]) + ',' + f(last[1]);
+  return d;
+}
+
+function drawSpark() {
+  const svg = document.getElementById('spark');
+  if (!svg) return;
+  const n = sparkHist.down.length;
+  const W = 1000, H = 172, PAD = 8;
+  const all = sparkHist.down.concat(sparkHist.up);
+  const peak = Math.max.apply(null, all.length ? all : [1]);
+  const yMax = peak * 1.18 || 1;
+  const xs = (i) => (n <= 1 ? 0 : (i / (n - 1)) * W);
+  const ys = (v) => H - (v / yMax) * (H - PAD * 2) - PAD;
+
+  let body = '';
+  for (let k = 0; k <= 4; k++) {
+    const y = (H / 4) * k;
+    body += '<line class="gridline" x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '"/>';
+  }
+
+  if (n >= 2) {
+    const pts = (arr) => arr.map((v, i) => [xs(i), ys(v)]);
+    const dDown = smoothD(pts(sparkHist.down));
+    const dUp = smoothD(pts(sparkHist.up));
+    body += '<path class="area up" d="' + dUp + ' L' + W + ',' + H + ' L0,' + H + ' Z"/>';
+    body += '<path class="area down" d="' + dDown + ' L' + W + ',' + H + ' L0,' + H + ' Z"/>';
+    body += '<path class="line up" d="' + dUp + '"/>';
+    body += '<path class="line down" d="' + dDown + '"/>';
+  }
+
+  svg.innerHTML =
+    '<defs>' +
+      '<linearGradient id="gDown" x1="0" y1="0" x2="0" y2="1">' +
+        '<stop offset="0%" stop-color="#22d3ee" stop-opacity=".26"/>' +
+        '<stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="gUp" x1="0" y1="0" x2="0" y2="1">' +
+        '<stop offset="0%" stop-color="#8b5cf6" stop-opacity=".22"/>' +
+        '<stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>' +
+      '</linearGradient>' +
+    '</defs>' + body;
+
+  const cd = document.getElementById('cDown');
+  const cu = document.getElementById('cUp');
+  if (cd) cd.textContent = fmtBytes(sparkHist.down[n - 1] || 0) + '/s';
+  if (cu) cu.textContent = fmtBytes(sparkHist.up[n - 1] || 0) + '/s';
+  const emp = document.getElementById('chartEmpty');
+  if (emp) emp.style.display = n >= 2 ? 'none' : 'flex';
+}
+
 /* ---------------- 概览 ---------------- */
 function initOverview() {
   let prev = null;
@@ -238,6 +315,7 @@ function initOverview() {
       const up = Math.max(0, d.bytes_in - prev.bytes_in) / dt;
       el('sDown').innerHTML = fmtBytes(down) + '<span class="u">/s</span>';
       el('sUp').innerHTML = fmtBytes(up) + '<span class="u">/s</span>';
+      pushHist(down, up);
     }
     el('sTotal').innerHTML = fmtBytes(d.bytes_out) + ' / ' + fmtBytes(d.bytes_in);
 

@@ -42,7 +42,7 @@ hickory-resolver = { version = "0.24", features = ["dns-over-https-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "logging"] }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
-ssh2 = "0.3"
 
 hex = "0.4"
 once_cell = "1.19"
+rusqlite = { version = "0.32", features = ["bundled"] }

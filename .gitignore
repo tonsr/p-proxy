@@ -9,3 +9,7 @@ log/
 .vscode/
 
 /target
+
+# 本地备份与迭代产物
+*.bak.*
+target-fast/

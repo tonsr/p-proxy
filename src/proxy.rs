@@ -30,7 +30,8 @@ pub async fn handle_http_request(
     http_enabled: bool,
     https_enabled: bool,
     allow_direct_access: bool,
-    direct_whitelist: Option<&crate::model::DirectAccessWhitelist>,
+    direct_policy: Option<&crate::model::DirectAccessPolicy>,
+    events: &std::sync::Arc<crate::events::Events>,
 ) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     if req.method() == Method::CONNECT {
         if !https_enabled {
@@ -48,7 +49,8 @@ pub async fn handle_http_request(
             dns,
             stats,
             allow_direct_access,
-            direct_whitelist,
+            direct_policy,
+            events,
         )
         .await;
     }
@@ -63,15 +65,55 @@ pub async fn handle_http_request(
 
     handle_forward_http(
         req,
+        client_addr,
         allow_anonymous,
         users,
         rules,
         dns,
         stats,
         allow_direct_access,
-        direct_whitelist,
+        direct_policy,
+        events,
     )
     .await
+}
+
+
+/// 上游端点描述（脱敏）：只保留 scheme + host + port，token 一律不落库。
+/// 单个上游的脱敏描述。
+pub(crate) fn describe_one(target: &UpstreamTarget, host: &str, port: u16) -> String {
+    match target {
+        UpstreamTarget::HttpProxy { host: h, port: p } => format!("http://{h}:{p}"),
+        UpstreamTarget::Socks5Proxy { host: h, port: p } => format!("socks5://{h}:{p}"),
+        UpstreamTarget::WsProxy { url_template, .. } => {
+            let rendered = url_template.replace("{domain}", &format!("{host}:{port}"));
+            crate::events::safe_upstream(&rendered)
+        }
+    }
+}
+
+/// 多上游描述：`a -> b`；空列表表示直连。
+pub(crate) fn describe_upstream(
+    targets: &[UpstreamTarget],
+    host: &str,
+    port: u16,
+) -> (crate::events::ServerProto, String) {
+    use crate::events::ServerProto;
+    let first = match targets.first() {
+        Some(t) => t,
+        None => return (ServerProto::Direct, "DIRECT".to_string()),
+    };
+    let proto = match first {
+        UpstreamTarget::HttpProxy { .. } => ServerProto::HttpProxy,
+        UpstreamTarget::Socks5Proxy { .. } => ServerProto::Socks5Proxy,
+        UpstreamTarget::WsProxy { .. } => ServerProto::WsProxy,
+    };
+    let desc = targets
+        .iter()
+        .map(|t| describe_one(t, host, port))
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    (proto, desc)
 }
 
 fn simple_response(code: StatusCode, msg: &str) -> Response<BoxBody<Bytes, Infallible>> {
@@ -90,13 +132,15 @@ fn proxy_auth_required() -> Response<BoxBody<Bytes, Infallible>> {
 
 async fn handle_forward_http(
     req: Request<Incoming>,
+    client_addr: SocketAddr,
     allow_anonymous: bool,
     users: &HashMap<String, crate::model::User>,
     rules: &CompiledRules,
     dns: Option<&crate::dns::DnsManager>,
     stats: Option<&crate::stats::DailyStats>,
     allow_direct_access: bool,
-    direct_whitelist: Option<&crate::model::DirectAccessWhitelist>,
+    direct_policy: Option<&crate::model::DirectAccessPolicy>,
+    events: &std::sync::Arc<crate::events::Events>,
 ) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     let proxy_auth = req
         .headers()
@@ -111,9 +155,11 @@ async fn handle_forward_http(
     }
 
     let (host, port, ip) = infer_destination_for_http(&req)?;
-    let mut chosen = rules.select_rule(&host, port, ip);
     let mut resolved_ip = ip;
-    if chosen.is_none() {
+    // 白名单优先直连：命中即跳过规则匹配
+    let prefer = prefer_direct(allow_direct_access, direct_policy, &host, port, &mut resolved_ip, dns).await;
+    let mut chosen = if prefer { None } else { rules.select_rule(&host, port, resolved_ip) };
+    if chosen.is_none() && !prefer {
         if let Some(dns) = dns {
             if let Ok(Some(resolved)) = dns.resolve_ip(&host).await {
                 resolved_ip = Some(resolved);
@@ -122,66 +168,111 @@ async fn handle_forward_http(
         }
     }
 
+    let user_name = match &auth {
+        crate::auth::AuthResult::Anonymous => None,
+        crate::auth::AuthResult::User(u) => Some(u.name.as_str()),
+    };
+    let rule_label = chosen
+        .as_ref()
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "direct".to_string());
+    let targets_cloned: Vec<UpstreamTarget> = chosen
+        .as_ref()
+        .map(|r| r.targets.clone())
+        .unwrap_or_default();
+    let (srv_proto, upstream_desc) = describe_upstream(&targets_cloned, &host, port);
+    let in_bytes = req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut guard = events.conn(
+        client_addr.ip(),
+        crate::events::ClientProto::Http,
+        srv_proto,
+        user_name,
+        &rule_label,
+        upstream_desc,
+        &host,
+        port,
+    );
+
     if let Some(rule) = chosen {
         if !is_rule_allowed(&auth, &rule.name) {
+            if let Some(g) = guard.as_mut() {
+                g.finish_ref(crate::events::Reason::Aborted, 0, 0);
+            }
             return Ok(simple_response(StatusCode::FORBIDDEN, "rule not allowed"));
         }
-        match &rule.target {
+        let res = match rule.primary() {
             UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
-                return forward_via_upstream_http_proxy(req, up_host, *up_port).await;
+                forward_via_upstream_http_proxy(req, up_host, *up_port).await
             }
             UpstreamTarget::Socks5Proxy { host: up_host, port: up_port } => {
-                return forward_via_upstream_socks5_proxy(req, up_host, *up_port).await;
+                forward_via_upstream_socks5_proxy(req, up_host, *up_port).await
             }
             UpstreamTarget::WsProxy { .. } => {
+                if let Some(g) = guard.as_mut() {
+                    g.finish_ref(crate::events::Reason::Aborted, 0, 0);
+                }
                 return Ok(simple_response(
                     StatusCode::NOT_IMPLEMENTED,
                     "ws upstream only supported for CONNECT/SOCKS5 tunnels",
                 ));
             }
-        }
+        };
+        finish_forward(&mut guard, &res, in_bytes);
+        return res;
     }
 
-    // No matching rule -> direct connect; 需通过直连开关与白名单校验
+    // No matching rule -> direct connect; 需通过直连开关与直连策略校验
     if !allow_direct_access {
         return Ok(simple_response(
             StatusCode::FORBIDDEN,
             "direct access disabled by config",
         ));
     }
-    if let Some(w) = direct_whitelist {
-        let ip = match resolved_ip {
-            Some(i) => i,
-            None => {
-                if let Some(dns) = dns {
-                    match dns.resolve_ip(&host).await {
-                        Ok(Some(addr)) => addr,
-                        _ => {
-                            return Ok(simple_response(
-                                StatusCode::FORBIDDEN,
-                                "could not resolve host for direct whitelist",
-                            ));
-                        }
-                    }
-                } else {
-                    return Ok(simple_response(
-                        StatusCode::FORBIDDEN,
-                        "direct whitelist requires resolvable host",
-                    ));
-                }
-            }
-        };
-        if !w.allows(ip, port) {
-            return Ok(simple_response(
-                StatusCode::FORBIDDEN,
-                "direct access not in whitelist",
-            ));
+    if !prefer {
+        if let Err(reason) = check_direct(direct_policy, &host, port, &mut resolved_ip, dns).await {
+            return Ok(simple_response(StatusCode::FORBIDDEN, reason));
         }
     }
-    forward_direct_http(req).await
+    let res = forward_direct_http(req, resolved_ip).await;
+    finish_forward(&mut guard, &res, in_bytes);
+    res
 }
 
-async fn forward_direct_http(req: Request<Incoming>) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
+/// 明文 HTTP 转发的一次请求即一个“连接”：成功写 normal，失败写 upstream_err；字节数取 Content-Length（近似）。
+fn finish_forward(
+    guard: &mut Option<crate::events::ConnGuard>,
+    res: &anyhow::Result<Response<BoxBody<Bytes, Infallible>>>,
+    in_bytes: u64,
+) {
+    let out_bytes = match res {
+        Ok(resp) => resp
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
+    if let Some(m) = crate::metrics() {
+        m.add_bytes(in_bytes, out_bytes);
+    }
+    if let Some(g) = guard.as_mut() {
+        match res {
+            Ok(_) => g.finish_ref(crate::events::Reason::Normal, in_bytes, out_bytes),
+            Err(_) => g.finish_ref(crate::events::Reason::UpstreamErr, in_bytes, 0),
+        }
+    }
+}
+
+async fn forward_direct_http(
+    req: Request<Incoming>,
+    connect_ip: Option<IpAddr>,
+) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     let (mut parts, body) = req.into_parts();
     let bytes = body.collect().await?.to_bytes();
 
@@ -204,7 +295,7 @@ async fn forward_direct_http(req: Request<Incoming>) -> anyhow::Result<Response<
     let mut out_req = Request::from_parts(parts, Full::new(bytes));
     *out_req.uri_mut() = uri;
 
-    let stream = TcpStream::connect(format!("{host}:{port}")).await?;
+    let stream = connect_direct(&host, port, connect_ip).await?;
     let stream = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(stream).await?;
     tokio::spawn(async move {
@@ -330,6 +421,61 @@ async fn forward_via_upstream_socks5_proxy(
     Ok(resp.map(|b| b.boxed()))
 }
 
+/// 白名单优先直连（仅 white 模式且白名单非空）：命中则跳过规则匹配。
+pub(crate) async fn prefer_direct(
+    allow_direct_access: bool,
+    policy: Option<&crate::model::DirectAccessPolicy>,
+    host: &str,
+    port: u16,
+    ip: &mut Option<IpAddr>,
+    dns: Option<&crate::dns::DnsManager>,
+) -> bool {
+    let Some(p) = policy else { return false };
+    if !allow_direct_access || !p.whitelist_priority() {
+        return false;
+    }
+    if ip.is_none() {
+        if let Some(d) = dns {
+            if let Ok(Some(r)) = d.resolve_ip(host).await {
+                *ip = Some(r);
+            }
+        }
+    }
+    p.hit_whitelist(host, *ip, port)
+}
+
+/// 未命中规则、准备本地直连前的校验：white 需命中白名单，black 需未命中黑名单。
+pub(crate) async fn check_direct(
+    policy: Option<&crate::model::DirectAccessPolicy>,
+    host: &str,
+    port: u16,
+    ip: &mut Option<IpAddr>,
+    dns: Option<&crate::dns::DnsManager>,
+) -> Result<(), &'static str> {
+    let Some(p) = policy else { return Ok(()) };
+    if p.is_noop() {
+        return Ok(());
+    }
+    // 先按 dns_domains 命中组解析（决定“走哪家 DNS”）；未命中组再退系统 DNS，
+    // 保证黑白名单判定用的 IP 与真实建连目标一致。
+    if ip.is_none() {
+        if let Some(d) = dns {
+            if let Ok(Some(a)) = d.resolve_ip(host).await {
+                *ip = Some(a);
+            }
+        }
+    }
+    if ip.is_none() {
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+            if let Some(sa) = addrs.into_iter().next() {
+                tracing::debug!(host, ip = %sa.ip(), "system dns resolved ip for direct access list");
+                *ip = Some(sa.ip());
+            }
+        }
+    }
+    p.allow_direct(host, *ip, port)
+}
+
 async fn handle_connect(
     req: Request<Incoming>,
     client_addr: SocketAddr,
@@ -339,7 +485,8 @@ async fn handle_connect(
     dns: Option<&crate::dns::DnsManager>,
     stats: Option<&crate::stats::DailyStats>,
     allow_direct_access: bool,
-    direct_whitelist: Option<&crate::model::DirectAccessWhitelist>,
+    direct_policy: Option<&crate::model::DirectAccessPolicy>,
+    events: &std::sync::Arc<crate::events::Events>,
 ) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     let proxy_auth = req
         .headers()
@@ -362,9 +509,12 @@ async fn handle_connect(
     let (host, port) = parse_connect_authority(&authority)?;
     let mut ip = host.parse::<IpAddr>().ok();
 
+    // 白名单优先直连：命中即跳过规则匹配
+    let prefer = prefer_direct(allow_direct_access, direct_policy, &host, port, &mut ip, dns).await;
+
     // CONNECT supports: rule match -> upstream tunnel, else (after DNS fallback) -> direct tunnel.
-    let mut chosen = rules.select_rule(&host, port, ip);
-    if chosen.is_none() {
+    let mut chosen = if prefer { None } else { rules.select_rule(&host, port, ip) };
+    if chosen.is_none() && !prefer {
         if let Some(dns) = dns {
             if let Ok(Some(resolved)) = dns.resolve_ip(&host).await {
                 ip = Some(resolved);
@@ -373,7 +523,7 @@ async fn handle_connect(
         }
     }
 
-    // 直连前校验：未命中规则且走直连时，检查 allow_direct_access 与白名单
+    // 直连前校验：未命中规则且走直连时，检查 allow_direct_access 与直连策略
     if chosen.is_none() {
         if !allow_direct_access {
             return Ok(simple_response(
@@ -381,40 +531,38 @@ async fn handle_connect(
                 "direct access disabled by config",
             ));
         }
-        if let Some(w) = direct_whitelist {
-            let check_ip = match ip {
-                Some(i) => i,
-                None => {
-                    if let Some(dns) = dns {
-                        match dns.resolve_ip(&host).await {
-                            Ok(Some(addr)) => addr,
-                            _ => {
-                                return Ok(simple_response(
-                                    StatusCode::FORBIDDEN,
-                                    "could not resolve host for direct whitelist",
-                                ));
-                            }
-                        }
-                    } else {
-                        return Ok(simple_response(
-                            StatusCode::FORBIDDEN,
-                            "direct whitelist requires resolvable host",
-                        ));
-                    }
-                }
-            };
-            if !w.allows(check_ip, port) {
-                return Ok(simple_response(
-                    StatusCode::FORBIDDEN,
-                    "direct access not in whitelist",
-                ));
+        if !prefer {
+            if let Err(reason) = check_direct(direct_policy, &host, port, &mut ip, dns).await {
+                return Ok(simple_response(StatusCode::FORBIDDEN, reason));
             }
         }
     }
 
+    let user_name = match &auth {
+        crate::auth::AuthResult::Anonymous => None,
+        crate::auth::AuthResult::User(u) => Some(u.name.as_str()),
+    };
+    let rule_label = chosen
+        .as_ref()
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "direct".to_string());
     let host_cloned = host.clone();
-    let target_cloned = chosen.map(|r| r.target.clone());
-    let wss_ech_ref = target_cloned.as_ref().and_then(|t| match t {
+    let targets_cloned: Vec<UpstreamTarget> =
+        chosen.map(|r| r.targets.clone()).unwrap_or_default();
+    // 直连建连用 dns_domains 组解析出的 IP；未命中组则回退系统 DNS
+    let ip_for_direct = ip;
+    let (srv_proto, upstream_desc) = describe_upstream(&targets_cloned, &host_cloned, port);
+    let guard = events.conn(
+        client_addr.ip(),
+        crate::events::ClientProto::Https,
+        srv_proto,
+        user_name,
+        &rule_label,
+        upstream_desc,
+        &host_cloned,
+        port,
+    );
+    let wss_ech_ref = targets_cloned.first().and_then(|t| match t {
         UpstreamTarget::WsProxy { wss_ech, .. } => wss_ech.as_ref(),
         _ => None,
     });
@@ -426,7 +574,7 @@ async fn handle_connect(
     let on_upgrade = hyper::upgrade::on(req);
 
     // 参考实现：CONNECT 且 WsProxy 时先连上 WSS 再给客户端 200，避免浏览器先发 ClientHello 后长时间等 ServerHello 导致超时。
-    if let Some(UpstreamTarget::WsProxy { url_template, headers, .. }) = &target_cloned {
+    if let Some(UpstreamTarget::WsProxy { url_template, headers, .. }) = targets_cloned.first() {
         const WSS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
         let connect_fut = connect_ws_proxy_upstream(
             &host_cloned,
@@ -450,11 +598,26 @@ async fn handle_connect(
                     match on_upgrade.await {
                         Ok(upgraded) => {
                             let client = TokioIo::new(upgraded);
-                            if let Err(e) = tunnel_ws_proxy_loop(client, &host_cloned, port, remote_r, remote_w).await {
-                                tracing::warn!(%client_addr, "tunnel error: {e:#}");
+                            match tunnel_ws_proxy_loop(client, &host_cloned, port, remote_r, remote_w).await {
+                                Ok((bi, bo)) => {
+                                    if let Some(g) = guard {
+                                        g.finish(crate::events::Reason::Normal, bi, bo);
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(g) = guard {
+                                        g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                                    }
+                                    tracing::warn!(%client_addr, "tunnel error: {e:#}");
+                                }
                             }
                         }
-                        Err(e) => tracing::debug!(%client_addr, "upgrade error: {e}"),
+                        Err(e) => {
+                            if let Some(g) = guard {
+                                g.finish(crate::events::Reason::ClientReset, 0, 0);
+                            }
+                            tracing::debug!(%client_addr, "upgrade error: {e}");
+                        }
                     }
                 });
                 let full = Full::new(Bytes::new());
@@ -469,22 +632,40 @@ async fn handle_connect(
                 return Ok(resp);
             }
             Err(e) => {
+                if let Some(g) = guard {
+                    g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                }
                 tracing::warn!(%client_addr, "wss upstream connect failed: {e:#}");
                 return Ok(simple_response(
                     StatusCode::BAD_GATEWAY,
-                    "upstream wss connect failed",
+                    &format!(
+                        "upstream wss connect failed [node: {}]",
+                        crate::node_name()
+                    ),
                 ));
             }
         }
     }
 
+    let rule_label_tunnel = rule_label.clone();
+    let cursor_tunnel = chosen
+        .map(|r| r.cursor.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(crate::model::UpstreamCursor::new()));
     tokio::spawn(async move {
         let result = match on_upgrade.await {
             Ok(upgraded) => {
-                if let Some(target) = target_cloned {
-                    tunnel_upgraded_stream(upgraded, &host_cloned, port, &target).await
+                if !targets_cloned.is_empty() {
+                    tunnel_upgraded_stream(
+                        upgraded,
+                        &host_cloned,
+                        port,
+                        &targets_cloned,
+                        &rule_label_tunnel,
+                        &cursor_tunnel,
+                    )
+                    .await
                 } else {
-                    tunnel_direct_upgraded_stream(upgraded, &host_cloned, port).await
+                    tunnel_direct_upgraded_stream(upgraded, &host_cloned, port, ip_for_direct).await
                 }
             }
             Err(e) => {
@@ -492,8 +673,18 @@ async fn handle_connect(
                 Err(e.into())
             }
         };
-        if let Err(e) = result {
-            tracing::warn!(%client_addr, "tunnel error: {e:#}");
+        match result {
+            Ok((bi, bo)) => {
+                if let Some(g) = guard {
+                    g.finish(crate::events::Reason::Normal, bi, bo);
+                }
+            }
+            Err(e) => {
+                if let Some(g) = guard {
+                    g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                }
+                tracing::warn!(%client_addr, "tunnel error: {e:#}");
+            }
         }
     });
 
@@ -508,15 +699,38 @@ async fn handle_connect(
     Ok(resp)
 }
 
+/// 直连建连：优先用 dns_domains 匹配组解析出的 IP（Host/SNI 仍用原域名），
+/// 组未命中或建连失败时回退系统 DNS 解析域名。
+pub(crate) async fn connect_direct(
+    host: &str,
+    port: u16,
+    ip: Option<IpAddr>,
+) -> anyhow::Result<TcpStream> {
+    if let Some(ip) = ip {
+        match TcpStream::connect(SocketAddr::new(ip, port)).await {
+            Ok(s) => {
+                tracing::debug!(host, %ip, port, "direct connect via pre-resolved ip");
+                return Ok(s);
+            }
+            Err(e) => {
+                tracing::warn!(host, %ip, port, error = %e, "direct connect via dns_domains ip failed, fallback to system dns");
+            }
+        }
+    }
+    Ok(TcpStream::connect(format!("{host}:{port}")).await?)
+}
+
 async fn tunnel_direct_upgraded_stream(
     upgraded: hyper::upgrade::Upgraded,
     host: &str,
     port: u16,
-) -> anyhow::Result<()> {
+    connect_ip: Option<IpAddr>,
+) -> anyhow::Result<(u64, u64)> {
     let mut client = TokioIo::new(upgraded);
-    let mut upstream = TcpStream::connect(format!("{host}:{port}")).await?;
-    let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
+    let mut upstream = connect_direct(host, port, connect_ip).await?;
+    let (a, b) = copy_bidirectional(&mut client, &mut upstream).await?;
+    if let Some(m) = crate::metrics() { m.add_bytes(a, b); }
+    Ok((a, b))
 }
 
 fn parse_connect_authority(s: &str) -> anyhow::Result<(String, u16)> {
@@ -530,26 +744,72 @@ fn parse_connect_authority(s: &str) -> anyhow::Result<(String, u16)> {
     Ok((host, port))
 }
 
+/// CONNECT 升级后按序尝试上游：先建连成功，再与客户端桥接；失败即换下一个。
+/// 注：WsProxy 在 CONNECT 路径由上游专门的“先连 WSS 再回 200”分支处理，此处跳过。
 pub async fn tunnel_upgraded_stream(
     client: hyper::upgrade::Upgraded,
     host: &str,
     port: u16,
-    upstream: &UpstreamTarget,
-) -> anyhow::Result<()> {
-    let client = TokioIo::new(client);
-    match upstream {
-        UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
-            tunnel_via_http_proxy(client, host, port, up_host, *up_port).await
+    targets: &[UpstreamTarget],
+    rule_name: &str,
+    cursor: &crate::model::UpstreamCursor,
+) -> anyhow::Result<(u64, u64)> {
+    let len = targets.len();
+    let start = cursor.start_index(len, crate::failover_switch_back());
+    let mut errors: Vec<String> = Vec::new();
+    for k in 0..len {
+        let idx = (start + k) % len;
+        let t = &targets[idx];
+        if matches!(t, UpstreamTarget::WsProxy { .. }) {
+            errors.push(format!("#{} ws: 该路径不参与降级", idx + 1));
+            continue;
         }
-        UpstreamTarget::Socks5Proxy { host: up_host, port: up_port } => {
-            tunnel_via_socks5_proxy(client, host, port, up_host, *up_port).await
+        let desc = describe_one(t, host, port);
+        let to = per_target_connect_timeout(t);
+        let conn = match tokio::time::timeout(to, connect_via_one(t, host, port, None)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                errors.push(format!("#{} {}: {:#}", idx + 1, desc, e));
+                continue;
+            }
+            Err(_) => {
+                errors.push(format!(
+                    "#{} {}: connect timeout {}ms",
+                    idx + 1,
+                    desc,
+                    to.as_millis()
+                ));
+                continue;
+            }
+        };
+        let switched = cursor.on_success(idx);
+        if idx > 0 && switched {
+            if let Some(m) = crate::metrics() {
+                m.on_upstream_fallback();
+            }
+            tracing::warn!(
+                rule = %rule_name,
+                chosen = idx + 1,
+                upstream = %desc,
+                "上游降级：优选不可用，已粘滞到备选"
+            );
         }
-        UpstreamTarget::WsProxy {
-            url_template,
-            headers,
-            wss_ech,
-        } => tunnel_via_ws_proxy(client, host, port, url_template, headers, wss_ech.as_ref()).await,
+        return match conn {
+            TunnelStream::Tcp(mut tcp) => {
+                let mut cli = TokioIo::new(client);
+                let (a, b) = copy_bidirectional(&mut cli, &mut tcp).await?;
+                Ok((a, b))
+            }
+            TunnelStream::Ws(_) => anyhow::bail!("internal: ws upstream on tcp tunnel path"),
+        };
     }
+    anyhow::bail!(
+        "全部上游失败 [node: {}] rule={} 尝试 {} 个: {}",
+        crate::node_name(),
+        rule_name,
+        targets.len(),
+        errors.join(" | ")
+    )
 }
 
 pub type WsRemoteReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
@@ -666,12 +926,16 @@ async fn tunnel_ws_proxy_loop(
     _port: u16,
     mut remote_r: WsRemoteReader,
     remote_w: WsRemoteWriter,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
     let (mut cr, mut cw) = tokio::io::split(client);
+    let up_bytes = std::sync::Arc::new(AtomicU64::new(0));
+    let down_bytes = std::sync::Arc::new(AtomicU64::new(0));
 
     let c2w = {
         let remote_w = std::sync::Arc::clone(&remote_w);
+        let up_bytes = std::sync::Arc::clone(&up_bytes);
         async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
@@ -679,6 +943,7 @@ async fn tunnel_ws_proxy_loop(
                 if n == 0 {
                     break;
                 }
+                up_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 let mut w = remote_w.lock().await;
                 crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
             }
@@ -688,10 +953,12 @@ async fn tunnel_ws_proxy_loop(
 
     let w2c = {
         let remote_w = std::sync::Arc::clone(&remote_w);
+        let down_bytes = std::sync::Arc::clone(&down_bytes);
         async move {
             loop {
                 match crate::ws_upstream_raw::read_ws_frame_payload(&mut *remote_r).await? {
                     Some(crate::ws_upstream_raw::WsFrameResult::Binary(p)) if !p.is_empty() => {
+                        down_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
                         cw.write_all(&p).await?;
                     }
                     Some(crate::ws_upstream_raw::WsFrameResult::Ping(p)) => {
@@ -710,20 +977,26 @@ async fn tunnel_ws_proxy_loop(
         r = c2w => r?,
         r = w2c => r?,
     }
-    Ok(())
+    Ok((
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed),
+    ))
 }
 
-/// TCP 隧道经 WS 上游时需按 WebSocket 帧读写，不能裸写字节（否则对端 tungstenite 会解析到 invalid opcode）。
 async fn tunnel_tcp_to_ws_upstream(
     client: TcpStream,
     mut remote_r: WsRemoteReader,
     remote_w: WsRemoteWriter,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
     let (mut cr, mut cw) = tokio::io::split(client);
+    let up_bytes = std::sync::Arc::new(AtomicU64::new(0));
+    let down_bytes = std::sync::Arc::new(AtomicU64::new(0));
 
     let c2w = {
         let remote_w = std::sync::Arc::clone(&remote_w);
+        let up_bytes = std::sync::Arc::clone(&up_bytes);
         async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
@@ -731,6 +1004,7 @@ async fn tunnel_tcp_to_ws_upstream(
                 if n == 0 {
                     break;
                 }
+                up_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 let mut w = remote_w.lock().await;
                 crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
             }
@@ -740,10 +1014,12 @@ async fn tunnel_tcp_to_ws_upstream(
 
     let w2c = {
         let remote_w = std::sync::Arc::clone(&remote_w);
+        let down_bytes = std::sync::Arc::clone(&down_bytes);
         async move {
             loop {
                 match crate::ws_upstream_raw::read_ws_frame_payload(&mut *remote_r).await? {
                     Some(crate::ws_upstream_raw::WsFrameResult::Binary(p)) if !p.is_empty() => {
+                        down_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
                         cw.write_all(&p).await?;
                     }
                     Some(crate::ws_upstream_raw::WsFrameResult::Ping(p)) => {
@@ -762,7 +1038,10 @@ async fn tunnel_tcp_to_ws_upstream(
         r = c2w => r?,
         r = w2c => r?,
     }
-    Ok(())
+    Ok((
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed),
+    ))
 }
 
 async fn tunnel_via_http_proxy(
@@ -771,7 +1050,7 @@ async fn tunnel_via_http_proxy(
     port: u16,
     upstream_host: &str,
     upstream_port: u16,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
     let mut upstream = TcpStream::connect(format!("{upstream_host}:{upstream_port}")).await?;
     let connect_req = format!(
         "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n\r\n"
@@ -800,8 +1079,9 @@ async fn tunnel_via_http_proxy(
         anyhow::bail!("upstream CONNECT failed: {}", resp_txt.lines().next().unwrap_or(""));
     }
 
-    let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
+    let (a, b) = copy_bidirectional(&mut client, &mut upstream).await?;
+    if let Some(m) = crate::metrics() { m.add_bytes(a, b); }
+    Ok((a, b))
 }
 
 async fn tunnel_via_ws_proxy(
@@ -811,7 +1091,7 @@ async fn tunnel_via_ws_proxy(
     url_template: &str,
     headers: &std::collections::BTreeMap<String, String>,
     wss_ech: Option<&crate::model::WssEchSettings>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
     let (remote_r, remote_w) =
         connect_ws_proxy_upstream(host, port, url_template, headers, wss_ech, None).await?;
     tunnel_ws_proxy_loop(client, host, port, remote_r, remote_w).await
@@ -823,7 +1103,7 @@ async fn tunnel_via_socks5_proxy(
     port: u16,
     upstream_host: &str,
     upstream_port: u16,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
     let mut upstream = crate::socks5_upstream::connect_via_socks5_with_context(
         upstream_host,
         upstream_port,
@@ -831,8 +1111,9 @@ async fn tunnel_via_socks5_proxy(
         port,
     )
     .await?;
-    let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(())
+    let (a, b) = copy_bidirectional(&mut client, &mut upstream).await?;
+    if let Some(m) = crate::metrics() { m.add_bytes(a, b); }
+    Ok((a, b))
 }
 
 /// Connect to target_host:target_port via HTTP CONNECT proxy; returns the tunnelled stream.
@@ -970,12 +1251,14 @@ impl TunnelStream {
     pub async fn run_tunnel(self, mut client: TcpStream) -> anyhow::Result<()> {
         match self {
             TunnelStream::Tcp(mut tcp) => {
-                let _ = copy_bidirectional(&mut client, &mut tcp).await;
+                if let Ok((a, b)) = copy_bidirectional(&mut client, &mut tcp).await {
+                    if let Some(m) = crate::metrics() { m.add_bytes(a, b); }
+                }
                 Ok(())
             }
             TunnelStream::Ws(ws) => {
                 let (r, w) = ws.into_inner();
-                tunnel_tcp_to_ws_upstream(client, r, w).await
+                tunnel_tcp_to_ws_upstream(client, r, w).await.map(|_| ())
             }
         }
     }
@@ -983,13 +1266,91 @@ impl TunnelStream {
 
 /// Connect to target_host:target_port via the given rule's upstream (HTTP, SOCKS5, or WS/WSS).
 /// For WsProxy, `version` is sent as header "ws-proxy" for same-protocol relay.
+/// 单个上游的建连超时：降级场景不能等满 upstream_timeout，否则切备线太慢。
+/// TCP 类（http/socks5）取 min(upstream_timeout, 3s)；ws/wss 握手属应用层，仍用 upstream_timeout。
+#[inline]
+fn per_target_connect_timeout(t: &UpstreamTarget) -> std::time::Duration {
+    match t {
+        UpstreamTarget::WsProxy { .. } => crate::upstream_timeout(),
+        _ => crate::upstream_timeout().min(std::time::Duration::from_secs(3)),
+    }
+}
+
 pub async fn connect_tcp_via_rule(
     rule: &crate::model::Rule,
     target_host: &str,
     target_port: u16,
     version: Option<&str>,
 ) -> anyhow::Result<TunnelStream> {
-    match &rule.target {
+    connect_tcp_via_targets(
+        &rule.targets,
+        &rule.name,
+        &rule.cursor,
+        target_host,
+        target_port,
+        version,
+    )
+    .await
+}
+
+/// 按序尝试多个上游：首个成功即返回，其余为降级备选。
+pub async fn connect_tcp_via_targets(
+    targets: &[UpstreamTarget],
+    rule_name: &str,
+    cursor: &crate::model::UpstreamCursor,
+    target_host: &str,
+    target_port: u16,
+    version: Option<&str>,
+) -> anyhow::Result<TunnelStream> {
+    let len = targets.len();
+    let start = cursor.start_index(len, crate::failover_switch_back());
+    let mut errors: Vec<String> = Vec::new();
+    for k in 0..len {
+        let idx = (start + k) % len;
+        let t = &targets[idx];
+        let desc = describe_one(t, target_host, target_port);
+        let to = per_target_connect_timeout(t);
+        match tokio::time::timeout(to, connect_via_one(t, target_host, target_port, version)).await {
+            Ok(Ok(s)) => {
+                let switched = cursor.on_success(idx);
+                if idx > 0 && switched {
+                    if let Some(m) = crate::metrics() {
+                        m.on_upstream_fallback();
+                    }
+                    tracing::warn!(
+                        rule = %rule_name,
+                        chosen = idx + 1,
+                        upstream = %desc,
+                        "上游降级：优选不可用，已切换到备选"
+                    );
+                }
+                return Ok(s);
+            }
+            Ok(Err(e)) => errors.push(format!("#{} {}: {:#}", idx + 1, desc, e)),
+            Err(_) => errors.push(format!(
+                "#{} {}: connect timeout {}ms",
+                idx + 1,
+                desc,
+                to.as_millis()
+            )),
+        }
+    }
+    anyhow::bail!(
+        "全部上游失败 [node: {}] rule={} 尝试 {} 个: {}",
+        crate::node_name(),
+        rule_name,
+        targets.len(),
+        errors.join(" | ")
+    )
+}
+
+async fn connect_via_one(
+    target: &UpstreamTarget,
+    target_host: &str,
+    target_port: u16,
+    version: Option<&str>,
+) -> anyhow::Result<TunnelStream> {
+    match target {
         UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
             let tcp = connect_tcp_via_http_proxy(up_host, *up_port, target_host, target_port).await?;
             Ok(TunnelStream::Tcp(tcp))
@@ -1024,6 +1385,21 @@ pub async fn connect_tcp_via_rule(
 }
 
 pub fn ws_proxy_token_ok(req: &Request<Incoming>, expected: &str) -> bool {
+    // 1) 自定义头 X-Pxy-Token（推荐，不落 URL 日志）
+    if let Some(v) = req.headers().get("x-pxy-token").and_then(|v| v.to_str().ok()) {
+        if v.trim() == expected {
+            return true;
+        }
+    }
+    // 2) 标准 Authorization: Bearer <token>
+    if let Some(a) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(t) = a.strip_prefix("Bearer ") {
+            if t.trim() == expected {
+                return true;
+            }
+        }
+    }
+    // 3) 兼容旧方式 query 参数
     let qs = req.uri().query().unwrap_or("");
     qs.split('&').any(|kv| kv == format!("token={expected}"))
 }

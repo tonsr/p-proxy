@@ -7,6 +7,109 @@ pub struct Config {
     #[serde(default)]
     pub version: Option<String>,
     pub proxy_server: ProxyServerConfig,
+    /// 事件记录配置。缺省时使用默认值（系统事件开启、客户端事件关闭）。
+    #[serde(default)]
+    pub events: EventsConfig,
+}
+
+/// 事件记录总配置。重启才生效的字段只有 `db_dir`（换目录需重启，避免运行中迁移文件）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EventsConfig {
+    #[serde(default)]
+    pub system: SystemEventsConfig,
+    #[serde(default)]
+    pub client: ClientEventsConfig,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            system: SystemEventsConfig::default(),
+            client: ClientEventsConfig::default(),
+        }
+    }
+}
+
+fn default_events_dir() -> String {
+    "./events".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SystemEventsConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    #[serde(default = "default_events_dir")]
+    pub db_dir: String,
+}
+
+impl Default for SystemEventsConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            db_dir: default_events_dir(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClientEventsConfig {
+    /// 关闭时热路径只剩一次原子读，连 channel 都没有。
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default = "default_events_dir")]
+    pub db_dir: String,
+    /// 有界队列容量；满则丢弃并计数，绝不阻塞代理主路径。
+    #[serde(default = "default_events_queue")]
+    pub queue_capacity: usize,
+    /// 定时刷盘周期（毫秒），空闲时也按此周期刷。
+    #[serde(default = "default_events_flush_ms")]
+    pub flush_interval_ms: u64,
+    /// 攒够多少行立即刷盘。
+    #[serde(default = "default_events_batch")]
+    pub batch_max_rows: usize,
+    /// 单段最多行数，达到即滚动。
+    #[serde(default = "default_events_table_rows")]
+    pub table_max_rows: u64,
+    /// 单段最长天数，达到即滚动。
+    #[serde(default = "default_events_table_days")]
+    pub table_max_days: u64,
+    /// 最多保留多少个历史段，超出删除最旧的。
+    #[serde(default = "default_events_history")]
+    pub max_history_tables: usize,
+}
+
+impl Default for ClientEventsConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            db_dir: default_events_dir(),
+            queue_capacity: default_events_queue(),
+            flush_interval_ms: default_events_flush_ms(),
+            batch_max_rows: default_events_batch(),
+            table_max_rows: default_events_table_rows(),
+            table_max_days: default_events_table_days(),
+            max_history_tables: default_events_history(),
+        }
+    }
+}
+
+fn default_events_queue() -> usize {
+    4096
+}
+fn default_events_flush_ms() -> u64 {
+    1000
+}
+fn default_events_batch() -> usize {
+    500
+}
+fn default_events_table_rows() -> u64 {
+    100_000
+}
+fn default_events_table_days() -> u64 {
+    30
+}
+fn default_events_history() -> usize {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -34,12 +137,46 @@ pub struct ProxyServerConfig {
 
     pub log: Option<LogConfig>,
 
+    /// 指标采集总开关（重启生效）
+    #[serde(default)]
+    pub metrics_enable: bool,
+    /// Prometheus 文本暴露（重启生效，需 metrics_enable=true）
+    #[serde(default)]
+    pub prometheus_enable: bool,
+    /// Prometheus 指标路径，默认 /metrics
+    #[serde(default)]
+    pub metrics_path: Option<String>,
+    /// 健康检查开关，默认 true
+    #[serde(default)]
+    pub healthz_enable: Option<bool>,
+    /// 健康检查路径，默认 /healthz
+    #[serde(default)]
+    pub healthz_path: Option<String>,
+    /// 最大并发连接数，0 = 不限制（重启生效）
+    #[serde(default)]
+    pub max_conn: usize,
+    /// 节点名，会出现在错误页，便于定位是哪个节点配置的问题（重启生效）
+    #[serde(default)]
+    pub node_name: Option<String>,
+    /// 上游连接超时毫秒，默认 30000（重启生效）
+    #[serde(default)]
+    pub upstream_timeout_ms: Option<u64>,
+    /// 降级粘滞在备选后，多久重新尝试首选上游（秒）。0 = 永不回切。默认 60。
+    pub failover_switch_back_secs: Option<u64>,
     /// 是否允许本地直连：匹配不上规则时是否允许直接连接目标。为 false 时禁止直连。
     #[serde(default = "default_true")]
     pub allow_direct_access: bool,
-    /// 直连白名单：仅当 allow_direct_access=true 时生效。格式：CIDR 或 CIDR:port 或 IP:port 或 IP:[port,range,...]，如 10.1.1.0/24、192.168.1.1:80、192.168.1.1:[80,443,30000-39999]。空列表表示不限制（全部允许）。
+    /// 直连策略模式：`white`（默认）或 `black`。
+    /// white：白名单命中即**优先直连**（跳过规则匹配），且是唯一允许直连的集合；
+    /// black：规则匹配优先，规则未命中要直连时用黑名单兜底拒绝。
+    #[serde(default = "default_direct_access_mode")]
+    pub direct_access_mode: String,
+    /// 直连白名单：格式 CIDR、CIDR:port、IP:port 或 CIDR:[port,range,...]。空列表在 white 模式下表示不限制。
     #[serde(default)]
     pub direct_access_white_list: Vec<String>,
+    /// 直连黑名单：格式同上，仅在 black 模式下、规则未命中要直连时生效。
+    #[serde(default)]
+    pub direct_access_black_list: Vec<String>,
 
     #[serde(default)]
     pub users: Vec<UserConfig>,
@@ -47,6 +184,10 @@ pub struct ProxyServerConfig {
     pub dns_domains: Vec<DnsDomainConfig>,
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
+}
+
+fn default_direct_access_mode() -> String {
+    "white".to_string()
 }
 
 fn default_true() -> bool {
@@ -76,6 +217,12 @@ pub struct LogConfig {
     pub path: String,
     #[serde(default)]
     pub encoding: Option<String>,
+    /// 日志滚动：never|minutely|hourly|daily，默认 never
+    #[serde(default)]
+    pub rolling: Option<String>,
+    /// 保留滚动文件数，0/缺省 = 不清理
+    #[serde(default)]
+    pub max_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -171,9 +318,60 @@ pub struct DnsDomainConfig {
 }
 
 pub fn load_config(path: &str) -> anyhow::Result<Config> {
-    let content = std::fs::read_to_string(path)?;
-    let cfg: Config = serde_yaml::from_str(&content)?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("读取配置文件 {path} 失败: {e}"))?;
+    let cfg: Config = serde_yaml::from_str(&content)
+        .map_err(|e| anyhow::anyhow!("配置文件 {path} 解析失败: {e}"))?;
+    validate_config(&cfg).map_err(|e| anyhow::anyhow!("配置文件 {path} 校验失败: {e}"))?;
     Ok(cfg)
+}
+
+/// 配置预检查：只做字段级语义校验，给出精确字段路径。任何一项失败都不允许部分生效。
+pub fn validate_config(cfg: &Config) -> anyhow::Result<()> {
+    let ps = &cfg.proxy_server;
+
+    if ps.prometheus_enable && !ps.metrics_enable {
+        anyhow::bail!(
+            "proxy_server.prometheus_enable=true 但 metrics_enable=false；未开启采集无法暴露指标"
+        );
+    }
+    if let Some(p) = &ps.metrics_path {
+        if !p.starts_with('/') {
+            anyhow::bail!("proxy_server.metrics_path 必须以 '/' 开头，当前为 {p:?}");
+        }
+    }
+    if let Some(p) = &ps.healthz_path {
+        if !p.starts_with('/') {
+            anyhow::bail!("proxy_server.healthz_path 必须以 '/' 开头，当前为 {p:?}");
+        }
+    }
+    if let Some(t) = ps.upstream_timeout_ms {
+        if t == 0 {
+            anyhow::bail!("proxy_server.upstream_timeout_ms 必须 > 0（0 会立即超时）");
+        }
+        if t > 600_000 {
+            anyhow::bail!("proxy_server.upstream_timeout_ms={t} 超过 600000（10 分钟）上限");
+        }
+    }
+    if let Some(s) = ps.failover_switch_back_secs {
+        if s > 86_400 {
+            anyhow::bail!("proxy_server.failover_switch_back_secs={s} 超过 86400（1 天）上限");
+        }
+    }
+    if let Some(log) = &ps.log {
+        if let Some(r) = &log.rolling {
+            let rl = r.to_ascii_lowercase();
+            if !matches!(rl.as_str(), "never" | "minutely" | "hourly" | "daily") {
+                anyhow::bail!(
+                    "proxy_server.log.rolling 仅支持 never|minutely|hourly|daily，当前为 {r:?}"
+                );
+            }
+        }
+        if log.enable && log.path.trim().is_empty() {
+            anyhow::bail!("proxy_server.log.enable=true 但 proxy_server.log.path 为空");
+        }
+    }
+    Ok(())
 }
 
 pub fn save_config(path: &str, cfg: &Config) -> anyhow::Result<()> {

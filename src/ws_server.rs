@@ -54,114 +54,6 @@ pub fn websocket_upgrade_manual(
     Ok((response, on_upgrade))
 }
 
-/// WebSSH: upgrade first, then connect via rule; on failure send error to client. Then wait password, SSH shell, bridge.
-pub async fn serve_webssh_with_connect(
-    ws: HyperWebsocket,
-    compiled_rule: crate::model::Rule,
-    target_host: String,
-    target_port: u16,
-    username: String,
-) -> anyhow::Result<()> {
-    use hyper_tungstenite::tungstenite::Message;
-    let ws = ws.await.context("ws upgrade await")?;
-    let (ws_sink, mut ws_stream) = ws.split();
-    let ws_sink = Arc::new(Mutex::new(ws_sink));
-
-    let tcp_stream = match crate::proxy::connect_tcp_via_rule(
-        &compiled_rule,
-        &target_host,
-        target_port,
-        None,
-    )
-    .await
-    {
-        Ok(crate::proxy::TunnelStream::Tcp(s)) => s,
-        Ok(crate::proxy::TunnelStream::Ws(_)) => {
-            let msg = "\r\nWebSSH 不支持经 WS/WSS 上游连接，请使用 TCP 类型隧道。\r\n";
-            let _ = ws_sink.lock().await.send(Message::Text(msg.to_string())).await;
-            tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-            return Err(anyhow::anyhow!("WebSSH over WS upstream not supported"));
-        }
-        Err(e) => {
-            let msg = format!("\r\n连接代理/目标失败: {}\r\n", e);
-            let _ = ws_sink.lock().await.send(Message::Text(msg)).await;
-            tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-            return Err(e.context("connect_tcp_via_rule"));
-        }
-    };
-
-    // Push password prompt so user types password in terminal (hidden); wait for next message as password.
-    let prompt = format!("{}@{}'s password: ", username, target_host);
-    let _ = ws_sink.lock().await.send(Message::Text(prompt)).await;
-
-    let password = match ws_stream.next().await {
-        Some(Ok(Message::Text(p))) => p,
-        Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
-        Some(Err(e)) => return Err(e.into()),
-        Some(Ok(Message::Close(_))) => anyhow::bail!("client closed before sending password"),
-        _ => anyhow::bail!("send password in terminal and press Enter"),
-    };
-
-    let _ = ws_sink.lock().await.send(Message::Text("connecting ...\r\n".to_string())).await;
-    let (tx_control, mut rx_control) = tokio::sync::mpsc::channel::<String>(2);
-    let (tx_ws_to_ssh, mut rx_ssh_to_ws) = match crate::webssh_ssh::run_ssh_shell(tcp_stream, &username, &password, Some(tx_control)).await {
-        Ok(x) => x,
-        Err(e) => {
-            let _ = ws_sink.lock().await.send(Message::Text(format!("\r\nSSH 登录失败: {}\r\n", e))).await;
-            tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-            return Err(e.context("SSH handshake/auth"));
-        }
-    };
-
-    // Drain control (FILE_LIST) and send SSH_READY, then run bridge.
-    let ws_sink_ctrl = ws_sink.clone();
-    let ctrl_done = async move {
-        while let Some(payload) = rx_control.recv().await {
-            let _ = ws_sink_ctrl.lock().await.send(Message::Text(format!("FILE_LIST:{}", payload))).await;
-        }
-        let _ = ws_sink_ctrl.lock().await.send(Message::Text("SSH_READY".to_string())).await;
-    };
-    ctrl_done.await;
-
-    let ws_sink_for_ping = ws_sink.clone();
-    let w2ssh = async move {
-        while let Some(msg) = ws_stream.next().await {
-            let msg = msg?;
-            match msg {
-                Message::Binary(b) => {
-                    if tx_ws_to_ssh.send(b).is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                Message::Ping(p) => {
-                    let mut sink = ws_sink_for_ping.lock().await;
-                    sink.send(Message::Pong(p)).await?;
-                }
-                Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {}
-            }
-        }
-        anyhow::Ok(())
-    };
-
-    let ws_sink_for_ssh = ws_sink.clone();
-    let ssh2w = async move {
-        while let Some(data) = rx_ssh_to_ws.recv().await {
-            let mut sink = ws_sink_for_ssh.lock().await;
-            if sink.send(Message::Binary(data)).await.is_err() {
-                break;
-            }
-        }
-        anyhow::Ok(())
-    };
-
-    tokio::select! {
-        r = w2ssh => r?,
-        r = ssh2w => r?,
-    }
-    Ok(())
-}
-
 /// Bridge WebSocket to an existing TCP stream (e.g. from connect_tcp_via_rule).
 #[allow(dead_code)]
 pub async fn serve_ws_tunnel_with_stream(
@@ -370,6 +262,7 @@ pub async fn serve_ws_tunnel_via_rule_or_direct_with_upgraded(
     chosen_rule: Option<crate::model::Rule>,
     same_protocol_downstream: bool,
     version: Option<String>,
+    connect_ip: Option<std::net::IpAddr>,
 ) -> anyhow::Result<()> {
     if let Some(rule) = chosen_rule {
         tracing::info!(%client_addr, %proxy_target, rule = %rule.name, "ws tunnel: connecting via rule");
@@ -396,7 +289,7 @@ pub async fn serve_ws_tunnel_via_rule_or_direct_with_upgraded(
         r
     } else {
         tracing::info!(%client_addr, %proxy_target, "ws tunnel: direct connect to target");
-        let tcp = TcpStream::connect(&proxy_target)
+        let tcp = crate::proxy::connect_direct(&host, port, connect_ip)
             .await
             .with_context(|| format!("connect target {proxy_target}"))?;
         tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");

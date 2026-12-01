@@ -4,6 +4,8 @@ use ipnet::IpNet;
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -59,11 +61,79 @@ pub struct WssEchSettings {
     pub ech_doh_cloudflare: bool,
 }
 
+/// 规则的上游游标：记住当前实际可用的上游索引，避免每条新连接都从挂掉的首选开始撞。
+/// Clone 时通过 Arc 共享同一份状态。
+#[derive(Debug, Default)]
+pub struct UpstreamCursor {
+    idx: AtomicUsize,
+    switched_ms: AtomicU64,
+}
+
+impl UpstreamCursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// 本次连接从哪个索引开始尝试。粘滞期内直接落在备选；超过回切周期仍从首选开始。
+    pub fn start_index(&self, len: usize, switch_back: std::time::Duration) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let cur = self.idx.load(Ordering::Relaxed) % len;
+        if cur == 0 {
+            return 0;
+        }
+        // switch_back == 0 表示永不回切
+        if switch_back.is_zero() {
+            return cur;
+        }
+        let switched = self.switched_ms.load(Ordering::Relaxed);
+        let elapsed = Self::now_ms().saturating_sub(switched);
+        if elapsed >= switch_back.as_millis() as u64 {
+            // 回切窗口到期：把游标归零，标记“本轮正在试首选”，
+            // 这样若首选仍失败、再次落到备选时能识别为一次新的切换并刷新时间戳。
+            self.idx.store(0, Ordering::Relaxed);
+            0
+        } else {
+            cur
+        }
+    }
+
+    /// 记录一次成功；返回是否发生了索引变化（用于只统计真实切换）。
+    /// 落到备选时刷新粘滞时间戳；回到首选则不复位时间戳（idx=0 时 start_index 直接返回 0）。
+    pub fn on_success(&self, idx: usize) -> bool {
+        let prev = self.idx.swap(idx, Ordering::Relaxed);
+        let switched = prev != idx;
+        if switched && idx > 0 {
+            self.switched_ms.store(Self::now_ms(), Ordering::Relaxed);
+        }
+        switched
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub name: String,
-    pub target: UpstreamTarget,
+    /// 有序上游列表：targets[0] 为优选，失败后按序降级。
+    pub targets: Vec<UpstreamTarget>,
     pub patterns: Vec<DomainPattern>,
+    /// 降级粘滞游标（Clone 共享同一份状态，不做全局锁表）。
+    pub cursor: Arc<UpstreamCursor>,
+}
+
+impl Rule {
+    /// 优选上游（列表首项）；解析阶段已保证非空。
+    #[inline]
+    pub fn primary(&self) -> &UpstreamTarget {
+        &self.targets[0]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,12 +439,14 @@ pub fn parse_rules(rules: &[RuleConfig]) -> anyhow::Result<Vec<Rule>> {
     rules
         .iter()
         .map(|r| {
-            let target = parse_target(&r.target, r.headers.as_ref(), r.wss_ech.as_ref())?;
+            let targets = parse_targets(&r.target, r.headers.as_ref(), r.wss_ech.as_ref())
+                .with_context(|| format!("规则 {} 的 target 解析失败", r.name))?;
             let patterns = parse_domains(r.domains.as_deref().unwrap_or(""))?;
             Ok(Rule {
                 name: r.name.clone(),
-                target,
+                targets,
                 patterns,
+                cursor: Arc::new(UpstreamCursor::new()),
             })
         })
         .collect()
@@ -391,7 +463,10 @@ pub fn parse_domain_patterns(domains: &str) -> anyhow::Result<Vec<DomainPattern>
 /// 直连白名单条目：网段 + 可选端口约束（无则任意端口）
 #[derive(Debug, Clone)]
 struct DirectAccessEntry {
-    net: IpNet,
+    /// IP/CIDR 条目
+    net: Option<IpNet>,
+    /// 域名条目（与 rule.domains 同一套语法：example.com / *.example.com / 通配）
+    domain: Option<DomainPattern>,
     ports: Option<Vec<PortAllow>>,
 }
 
@@ -402,8 +477,16 @@ enum PortAllow {
 }
 
 impl DirectAccessEntry {
-    fn allows(&self, ip: IpAddr, port: u16) -> bool {
-        if !self.net.contains(&ip) {
+    fn allows(&self, host: &str, ip: Option<IpAddr>, port: u16) -> bool {
+        let addr_ok = match (&self.net, &self.domain) {
+            (Some(n), _) => match ip {
+                Some(i) => n.contains(&i),
+                None => false,
+            },
+            (None, Some(d)) => d.matches_host(host),
+            (None, None) => false,
+        };
+        if !addr_ok {
             return false;
         }
         let Some(ref ports) = self.ports else {
@@ -416,6 +499,94 @@ impl DirectAccessEntry {
     }
 }
 
+/// 直连策略：white 模式下白名单既决定"优先直连"，也是唯一允许直连的集合；
+/// black 模式下黑名单只在"规则未命中、准备本地直连"时做兜底拒绝。
+#[derive(Debug, Clone)]
+pub struct DirectAccessPolicy {
+    pub white_mode: bool,
+    pub whitelist: DirectAccessWhitelist,
+    pub blacklist: DirectAccessWhitelist,
+}
+
+impl DirectAccessPolicy {
+    /// 当前生效的列表为空时等同于"不限制"，无需在热路径上做判定。
+    /// 注意：白/黑名单可以同时存在于配置里，真正生效的只有 `direct_access_mode` 指定的那一个。
+    pub fn is_noop(&self) -> bool {
+        if self.white_mode {
+            self.whitelist.is_empty()
+        } else {
+            self.blacklist.is_empty()
+        }
+    }
+
+    /// 当前模式生效的是哪张表（仅用于日志/自检）。
+    pub fn active_list_len(&self) -> usize {
+        if self.white_mode {
+            self.whitelist.len()
+        } else {
+            self.blacklist.len()
+        }
+    }
+
+    /// white 模式且白名单非空 → 命中即跳过规则匹配。
+    pub fn whitelist_priority(&self) -> bool {
+        self.white_mode && !self.whitelist.is_empty()
+    }
+
+    pub fn hit_whitelist(&self, host: &str, ip: Option<IpAddr>, port: u16) -> bool {
+        self.white_mode && !self.whitelist.is_empty() && self.whitelist.allows(host, ip, port)
+    }
+
+    /// 未命中规则、准备本地直连时的最终裁决（调用方需先把域名解析成 IP）。
+    pub fn allow_direct(
+        &self,
+        host: &str,
+        ip: Option<IpAddr>,
+        port: u16,
+    ) -> Result<(), &'static str> {
+        if self.white_mode {
+            if self.whitelist.is_empty() {
+                return Ok(());
+            }
+            if self.whitelist.allows(host, ip, port) {
+                Ok(())
+            } else {
+                Err("direct access not in whitelist")
+            }
+        } else {
+            if self.blacklist.is_empty() {
+                return Ok(());
+            }
+            if self.blacklist.allows(host, ip, port) {
+                Err("direct access blacklisted")
+            } else if ip.is_some() {
+                Ok(())
+            } else {
+                // 黑名单兜底：解析不出 IP 且域名未命中，无法判定，按拒绝处理（fail-closed）。
+                Err("direct access blacklist requires resolvable host")
+            }
+        }
+    }
+}
+
+/// 解析直连策略。mode: "white" | "black"（大小写不敏感，默认 white）。
+pub fn parse_direct_access_policy(
+    mode: &str,
+    white: &[String],
+    black: &[String],
+) -> anyhow::Result<DirectAccessPolicy> {
+    let white_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "white" => true,
+        "black" => false,
+        other => anyhow::bail!("invalid direct_access_mode: {other} (expect white|black)"),
+    };
+    Ok(DirectAccessPolicy {
+        white_mode,
+        whitelist: parse_direct_access_white_list(white)?,
+        blacklist: parse_direct_access_white_list(black)?,
+    })
+}
+
 /// 编译后的直连白名单；空列表在调用方表示为 None（不限制）。
 #[derive(Debug, Clone)]
 pub struct DirectAccessWhitelist {
@@ -423,8 +594,16 @@ pub struct DirectAccessWhitelist {
 }
 
 impl DirectAccessWhitelist {
-    pub fn allows(&self, ip: IpAddr, port: u16) -> bool {
-        self.entries.iter().any(|e| e.allows(ip, port))
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn allows(&self, host: &str, ip: Option<IpAddr>, port: u16) -> bool {
+        self.entries.iter().any(|e| e.allows(host, ip, port))
     }
 }
 
@@ -443,11 +622,26 @@ pub fn parse_direct_access_white_list(raw: &[String]) -> anyhow::Result<DirectAc
         } else {
             (s, "")
         };
-        let net = if host_part.contains('/') {
-            host_part.parse::<IpNet>().context("invalid direct_access cidr")?
+        // IP / CIDR 走网段匹配；其余按域名语法解析（与 rule.domains 完全一致）
+        let (net, domain) = if host_part.contains('/') {
+            (
+                Some(
+                    host_part
+                        .parse::<IpNet>()
+                        .context("invalid direct_access cidr")?,
+                ),
+                None,
+            )
+        } else if let Ok(ip) = host_part.parse::<IpAddr>() {
+            (Some(IpNet::from(ip)), None)
         } else {
-            let ip = host_part.parse::<IpAddr>().context("invalid direct_access ip/host")?;
-            IpNet::from(ip)
+            let pats = parse_domains(host_part)
+                .with_context(|| format!("invalid direct_access domain: {host_part}"))?;
+            let d = pats
+                .into_iter()
+                .next()
+                .context("empty direct_access domain pattern")?;
+            (None, Some(d))
         };
         let ports = if port_part.is_empty() {
             None
@@ -476,9 +670,61 @@ pub fn parse_direct_access_white_list(raw: &[String]) -> anyhow::Result<DirectAc
                 Some(list)
             }
         };
-        entries.push(DirectAccessEntry { net, ports });
+        entries.push(DirectAccessEntry { net, domain, ports });
     }
     Ok(DirectAccessWhitelist { entries })
+}
+
+/// 按顶层逗号切分多上游；只有逗号后紧跟协议前缀时才切，避免切断 ws URL 自带的逗号。
+fn split_target_list(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            let rest = &s[j..];
+            let starts_proto = rest.starts_with("HTTP ")
+                || rest.starts_with("http ")
+                || rest.starts_with("SOCKS5 ")
+                || rest.starts_with("socks5 ")
+                || rest.starts_with("ws://")
+                || rest.starts_with("wss://");
+            if starts_proto {
+                out.push(s[start..i].trim());
+                start = j;
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push(s[start..].trim());
+    out.retain(|x| !x.is_empty());
+    out
+}
+
+/// 解析 target 字段：`HTTP h:p` / `SOCKS5 h:p` / `ws(s)://...`；顶层逗号分隔为**有序降级列表**。
+pub fn parse_targets(
+    target: &str,
+    headers: Option<&Vec<HeaderConfig>>,
+    wss_ech_yaml: Option<&RuleWssEchYaml>,
+) -> anyhow::Result<Vec<UpstreamTarget>> {
+    let parts = split_target_list(target);
+    if parts.is_empty() {
+        anyhow::bail!("target 为空（至少需要 1 个上游）");
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (idx, p) in parts.iter().enumerate() {
+        let t = parse_target(p, headers, wss_ech_yaml)
+            .with_context(|| format!("target 第 {} 个上游解析失败: {:?}", idx + 1, p))?;
+        out.push(t);
+    }
+    Ok(out)
 }
 
 fn parse_target(
@@ -487,12 +733,18 @@ fn parse_target(
     wss_ech_yaml: Option<&RuleWssEchYaml>,
 ) -> anyhow::Result<UpstreamTarget> {
     let target = target.trim();
-    if let Some(rest) = target.strip_prefix("HTTP ") {
+    if let Some(rest) = target
+        .strip_prefix("HTTP ")
+        .or_else(|| target.strip_prefix("http "))
+    {
         let (host, port) = split_host_port(rest.trim())?;
         return Ok(UpstreamTarget::HttpProxy { host, port });
     }
 
-    if let Some(rest) = target.strip_prefix("SOCKS5 ") {
+    if let Some(rest) = target
+        .strip_prefix("SOCKS5 ")
+        .or_else(|| target.strip_prefix("socks5 "))
+    {
         let (host, port) = split_host_port(rest.trim())?;
         return Ok(UpstreamTarget::Socks5Proxy { host, port });
     }

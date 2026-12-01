@@ -7,11 +7,12 @@ mod socks5;
 mod socks5_upstream;
 mod tls;
 mod ws_rate_limit;
+mod events;
 mod ws_upstream_raw;
 mod wss_ech;
 mod ui;
+mod metrics;
 mod ws_server;
-mod webssh_ssh;
 mod stats;
 
 use crate::config::{load_config, TunnelType};
@@ -36,6 +37,39 @@ use tokio_rustls::TlsAcceptor;
 
 const CONFIG_PATH: &str = "config.yaml";
 
+/// 启动期定死的节点名（热加载不可改），用于错误页定位。
+pub(crate) static NODE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// 启动期定死的上游连接超时。
+pub(crate) static UPSTREAM_TIMEOUT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+/// 启动期定死的降级回切周期：粘滞在备选后多久重新尝试首选；0 = 永不回切。
+pub(crate) static FAILOVER_SWITCH_BACK: std::sync::OnceLock<std::time::Duration> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn node_name() -> &'static str {
+    NODE_NAME.get().map(|s| s.as_str()).unwrap_or("")
+}
+
+/// 全局唯一的指标句柄：state 与转发热路径共用同一份。
+pub(crate) static METRICS: std::sync::OnceLock<Arc<metrics::Metrics>> = std::sync::OnceLock::new();
+
+pub(crate) fn metrics() -> Option<&'static Arc<metrics::Metrics>> {
+    METRICS.get()
+}
+
+pub(crate) fn failover_switch_back() -> std::time::Duration {
+    FAILOVER_SWITCH_BACK
+        .get()
+        .copied()
+        .unwrap_or(std::time::Duration::from_secs(60))
+}
+
+pub(crate) fn upstream_timeout() -> std::time::Duration {
+    UPSTREAM_TIMEOUT
+        .get()
+        .copied()
+        .unwrap_or(std::time::Duration::from_secs(30))
+}
+
 #[derive(Clone)]
 pub(crate) struct AppStateInner {
     pub config_path: String,
@@ -45,9 +79,13 @@ pub(crate) struct AppStateInner {
     pub dns: Option<Arc<DnsManager>>,
     pub stats: Arc<stats::DailyStats>,
     /// 直连白名单（仅当 direct_access_white_list 非空时存在）；与 allow_direct_access 配合限制本地直连目标。
-    pub direct_whitelist: Option<Arc<model::DirectAccessWhitelist>>,
+    pub direct_policy: Option<Arc<model::DirectAccessPolicy>>,
     /// ws_proxy 请求频率限制状态（按 IP 每分钟计数）。
     pub ws_proxy_rate_limiter: Arc<ws_rate_limit::WsProxyRateLimiter>,
+    /// 事件记录句柄（客户端事件可热开关；关闭时热路径零成本）。
+    pub events: Arc<events::Events>,
+    /// 运行指标（metrics_enable 关闭时所有累加空转）。
+    pub metrics: Arc<metrics::Metrics>,
 }
 
 /// Shared state: UI can replace cfg/users/rules/dns on save; workers read via clone.
@@ -56,7 +94,25 @@ pub(crate) type AppState = Arc<RwLock<AppStateInner>>;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = load_config(CONFIG_PATH).context("read config.yaml")?;
+    let _ = NODE_NAME.set(cfg.proxy_server.node_name.clone().unwrap_or_default());
+    let _ = UPSTREAM_TIMEOUT.set(std::time::Duration::from_millis(
+        cfg.proxy_server.upstream_timeout_ms.unwrap_or(30_000).max(1),
+    ));
+    let _ = FAILOVER_SWITCH_BACK.set(std::time::Duration::from_secs(
+        cfg.proxy_server.failover_switch_back_secs.unwrap_or(60),
+    ));
+    let _ = METRICS.set(Arc::new(metrics::Metrics::new(cfg.proxy_server.metrics_enable)));
 
+    // 降级留痕：审计类能力被关闭时，必须不受 log.enable 控制地打到 stderr，避免"静默降级"。
+    if !cfg.proxy_server.log.as_ref().map(|l| l.enable).unwrap_or(false) {
+        eprintln!("WARN: proxy_server.log.enable=false —— 运行日志未落盘，仅保留 stderr 关键事件");
+    }
+    if !cfg.proxy_server.metrics_enable {
+        eprintln!("WARN: metrics_enable=false —— 指标采集关闭，/metrics 不可用");
+    }
+    if !cfg.events.system.enable {
+        eprintln!("WARN: events.system.enable=false —— 启动/停止事件不落审计表，异常退出无法告警");
+    }
     init_logging(&cfg)?;
 
     let users = users_by_name(parse_users(&cfg.proxy_server.users));
@@ -68,6 +124,19 @@ async fn main() -> anyhow::Result<()> {
             &cfg.proxy_server.dns_domains,
         )?)?))
     };
+
+    // 事件子系统必须最先启动：TCP tunnel listener 也在下面 spawn，需要它。
+    //
+    // 审计表只记真实发生的事件（启动/停止），异常停机**不补写**：
+    // 「最后一条生命周期事件是启动」本身即异常停机的判据，由查询方（告警/巡检）直接判定。
+    // 这里只在 stderr 留一句提示，便于人工看容器日志时一眼认出。
+    let prev_lifecycle = events::Events::last_system_event(&cfg.events.system.db_dir);
+    let events = events::Events::start(&cfg.events);
+    if let Some((ev, detail)) = prev_lifecycle {
+        if ev == "启动" {
+            tracing::warn!("上次运行未正常关闭（最后事件=启动，无对应停止: {detail}）");
+        }
+    }
 
     let mut has_endpoint = false;
 
@@ -107,9 +176,16 @@ async fn main() -> anyhow::Result<()> {
             };
             let rule_name = rule_cfg.name.clone();
             let tunnel_name = ep.tunnel_name.clone();
+            let events_for_listener = Arc::clone(&events);
             tokio::spawn(async move {
-                if let Err(e) =
-                    run_tcp_tunnel_listener(bind_addr, compiled_rule, target_host, target_port).await
+                if let Err(e) = run_tcp_tunnel_listener(
+                    bind_addr,
+                    compiled_rule,
+                    target_host,
+                    target_port,
+                    events_for_listener,
+                )
+                .await
                 {
                     tracing::warn!("tcp tunnel {}:{} error: {e:#}", rule_name, tunnel_name);
                 }
@@ -120,12 +196,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let direct_whitelist = if cfg.proxy_server.direct_access_white_list.is_empty() {
-        None
-    } else {
-        Some(Arc::new(model::parse_direct_access_white_list(
+    let direct_policy = {
+        let p = model::parse_direct_access_policy(
+            &cfg.proxy_server.direct_access_mode,
             &cfg.proxy_server.direct_access_white_list,
-        )?))
+            &cfg.proxy_server.direct_access_black_list,
+        )?;
+        if p.is_noop() { None } else { Some(Arc::new(p)) }
     };
     let inner = AppStateInner {
         config_path: CONFIG_PATH.to_string(),
@@ -134,8 +211,13 @@ async fn main() -> anyhow::Result<()> {
         rules: Arc::new(rules),
         dns,
         stats: Arc::new(stats::DailyStats::default()),
-        direct_whitelist,
+        direct_policy,
         ws_proxy_rate_limiter: Arc::new(ws_rate_limit::WsProxyRateLimiter::new()),
+        events: Arc::clone(&events),
+        metrics: METRICS
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(metrics::Metrics::new(false))),
     };
     let state: AppState = Arc::new(RwLock::new(inner));
 
@@ -172,7 +254,7 @@ async fn main() -> anyhow::Result<()> {
                     tokio::spawn(async move {
                         match acceptor.accept(tcp).await {
                             Ok(tls_stream) => {
-                                let (cfg, users, rules, dns, stats, direct_whitelist) = {
+                                let (cfg, users, rules, dns, stats, direct_policy) = {
                                     let g = st2.read().await;
                                     (
                                         g.cfg.clone(),
@@ -180,11 +262,11 @@ async fn main() -> anyhow::Result<()> {
                                         g.rules.clone(),
                                         g.dns.clone(),
                                         g.stats.clone(),
-                                        g.direct_whitelist.clone(),
+                                        g.direct_policy.clone(),
                                     )
                                 };
                                 if let Err(e) = serve_http_tls(
-                                    tls_stream, addr, st2, cfg, users, rules, dns, stats, direct_whitelist,
+                                    tls_stream, addr, st2, cfg, users, rules, dns, stats, direct_policy,
                                 )
                                 .await
                                 {
@@ -217,18 +299,44 @@ async fn main() -> anyhow::Result<()> {
         .context("invalid bind address/port")?;
         let listener = TcpListener::bind(bind).await?;
         tracing::info!(%bind, "listening");
+        let conn_sem = make_conn_sem(cfg.proxy_server.max_conn);
+        spawn_signal_tasks(state.clone());
         loop {
-            let (stream, addr) = listener.accept().await?;
+            let (stream, addr) = match listener.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("accept error: {e}");
+                    continue;
+                }
+            };
+            let permit = match acquire_conn(&conn_sem, &state, addr) {
+                Some(p) => p,
+                None => {
+                    drop(stream);
+                    continue;
+                }
+            };
             let st = state.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(stream, addr, st).await {
+                let _permit = permit;
+                if let Some(m) = crate::metrics() {
+                    m.on_accept();
+                }
+                let r = handle_connection(stream, addr, st).await;
+                if let Some(m) = crate::metrics() {
+                    m.on_close();
+                }
+                if let Err(e) = r {
                     tracing::debug!(%addr, "conn error: {e:#}");
                 }
             });
         }
     } else if has_endpoint {
-        // 无明文监听时等待 Ctrl+C，避免 main 返回导致进程退出、spawn 的 TLS / TCP tunnel 等被杀死
+        // 无明文监听时等待退出信号，避免 main 返回导致进程退出、spawn 的 TLS / TCP tunnel 等被杀死
+        spawn_signal_tasks(state.clone());
         tokio::signal::ctrl_c().await.context("ctrl_c")?;
+        let ev = { state.read().await.events.clone() };
+        ev.shutdown();
         tracing::info!("shutting down");
     }
     Ok(())
@@ -260,7 +368,37 @@ fn init_logging(cfg: &config::Config) -> anyhow::Result<()> {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let file_appender = tracing_appender::rolling::never(dir, file);
+    // 日志滚动：never|minutely|hourly|daily（启动生效，热加载不可改）
+    let rotation = match log_cfg
+        .rolling
+        .as_deref()
+        .unwrap_or("never")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "minutely" => tracing_appender::rolling::Rotation::MINUTELY,
+        "hourly" => tracing_appender::rolling::Rotation::HOURLY,
+        "daily" => tracing_appender::rolling::Rotation::DAILY,
+        _ => tracing_appender::rolling::Rotation::NEVER,
+    };
+    let (prefix, suffix) = match file.rsplit_once('.') {
+        Some((p, x)) if !p.is_empty() && !x.is_empty() => (p.to_string(), x.to_string()),
+        _ => (file.clone(), String::new()),
+    };
+    let file_appender = {
+        let mut b = tracing_appender::rolling::Builder::new()
+            .rotation(rotation)
+            .filename_prefix(prefix);
+        if !suffix.is_empty() {
+            b = b.filename_suffix(suffix);
+        }
+        if let Some(n) = log_cfg.max_files {
+            if n > 0 {
+                b = b.max_log_files(n);
+            }
+        }
+        b.build(dir)?
+    };
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
 
     // Keep guard alive forever by leaking it. (Simple service-style process.)
@@ -286,6 +424,7 @@ async fn run_tcp_tunnel_listener(
     rule: model::Rule,
     target_host: String,
     target_port: u16,
+    events: Arc<events::Events>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     tracing::info!(%bind_addr, "tcp tunnel listening");
@@ -293,10 +432,26 @@ async fn run_tcp_tunnel_listener(
         let (mut client_stream, client_addr) = listener.accept().await?;
         let rule = rule.clone();
         let target_host = target_host.clone();
+        let events = Arc::clone(&events);
         tokio::spawn(async move {
-            const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+            let (srv_proto, upstream_desc) = proxy::describe_upstream(
+                &rule.targets,
+                &target_host,
+                target_port,
+            );
+            let guard = events.conn(
+                client_addr.ip(),
+                crate::events::ClientProto::TcpTunnel,
+                srv_proto,
+                None,
+                &rule.name,
+                upstream_desc,
+                &target_host,
+                target_port,
+            );
+            let upstream_connect_timeout = crate::upstream_timeout();
             let connect_result = tokio::time::timeout(
-                UPSTREAM_CONNECT_TIMEOUT,
+                upstream_connect_timeout,
                 proxy::connect_tcp_via_rule(&rule, &target_host, target_port, None),
             )
             .await;
@@ -305,25 +460,41 @@ async fn run_tcp_tunnel_listener(
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     tracing::debug!(%client_addr, "tcp tunnel upstream connect error: {e:#}");
+                    if let Some(g) = guard {
+                        g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                    }
                     let _ = client_stream.shutdown().await;
                     return;
                 }
                 Err(_) => {
-                    tracing::warn!(%client_addr, "tcp tunnel upstream connect timeout after {:?}", UPSTREAM_CONNECT_TIMEOUT);
+                    tracing::warn!(%client_addr, "tcp tunnel upstream connect timeout after {:?}", upstream_connect_timeout);
+                    if let Some(g) = guard {
+                        g.finish(crate::events::Reason::Timeout, 0, 0);
+                    }
                     let _ = client_stream.shutdown().await;
                     return;
                 }
             };
 
-            if let Err(e) = remote.run_tunnel(client_stream).await {
-                tracing::debug!(%client_addr, "tcp tunnel bridge error: {e:#}");
+            match remote.run_tunnel(client_stream).await {
+                Ok(()) => {
+                    if let Some(g) = guard {
+                        g.finish(crate::events::Reason::Normal, 0, 0);
+                    }
+                }
+                Err(e) => {
+                    if let Some(g) = guard {
+                        g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                    }
+                    tracing::debug!(%client_addr, "tcp tunnel bridge error: {e:#}");
+                }
             }
         });
     }
 }
 
 async fn handle_connection(stream: TcpStream, addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
-    let (cfg, users, rules, dns, stats, direct_whitelist) = {
+    let (cfg, users, rules, dns, stats, direct_policy, events) = {
         let g = state.read().await;
         (
             g.cfg.clone(),
@@ -331,7 +502,8 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, state: AppState)
             g.rules.clone(),
             g.dns.clone(),
             g.stats.clone(),
-            g.direct_whitelist.clone(),
+            g.direct_policy.clone(),
+            g.events.clone(),
         )
     };
     // Peek first byte to detect SOCKS5.
@@ -350,7 +522,8 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, state: AppState)
             dns.as_deref(),
             Some(&stats),
             cfg.proxy_server.allow_direct_access,
-            direct_whitelist.as_deref(),
+            direct_policy.as_deref(),
+            &events,
         )
         .await;
     }
@@ -360,7 +533,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, state: AppState)
         anyhow::bail!("http/https proxy disabled");
     }
 
-    serve_http(stream, addr, state, cfg, users, rules, dns, stats, direct_whitelist).await
+    serve_http(stream, addr, state, cfg, users, rules, dns, stats, direct_policy).await
 }
 
 async fn serve_http(
@@ -372,7 +545,7 @@ async fn serve_http(
     rules: Arc<CompiledRules>,
     dns: Option<Arc<DnsManager>>,
     stats: Arc<stats::DailyStats>,
-    direct_whitelist: Option<Arc<model::DirectAccessWhitelist>>,
+    direct_policy: Option<Arc<model::DirectAccessPolicy>>,
 ) -> anyhow::Result<()> {
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let st = state.clone();
@@ -381,8 +554,8 @@ async fn serve_http(
         let rules = rules.clone();
         let dns = dns.clone();
         let stats = stats.clone();
-        let direct_whitelist = direct_whitelist.clone();
-        async move { route_http(req, client_addr, st, cfg, users, rules, dns, stats, direct_whitelist).await }
+        let direct_policy = direct_policy.clone();
+        async move { route_http(req, client_addr, st, cfg, users, rules, dns, stats, direct_policy).await }
     });
 
     hyper::server::conn::http1::Builder::new()
@@ -404,7 +577,7 @@ async fn serve_http_tls(
     rules: Arc<CompiledRules>,
     dns: Option<Arc<DnsManager>>,
     stats: Arc<stats::DailyStats>,
-    direct_whitelist: Option<Arc<model::DirectAccessWhitelist>>,
+    direct_policy: Option<Arc<model::DirectAccessPolicy>>,
 ) -> anyhow::Result<()> {
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let st = state.clone();
@@ -413,8 +586,8 @@ async fn serve_http_tls(
         let rules = rules.clone();
         let dns = dns.clone();
         let stats = stats.clone();
-        let direct_whitelist = direct_whitelist.clone();
-        async move { route_http(req, client_addr, st, cfg, users, rules, dns, stats, direct_whitelist).await }
+        let direct_policy = direct_policy.clone();
+        async move { route_http(req, client_addr, st, cfg, users, rules, dns, stats, direct_policy).await }
     });
 
     hyper::server::conn::http1::Builder::new()
@@ -436,9 +609,53 @@ async fn route_http(
     rules: Arc<CompiledRules>,
     dns: Option<Arc<DnsManager>>,
     stats: Arc<stats::DailyStats>,
-    direct_whitelist: Option<Arc<model::DirectAccessWhitelist>>,
+    direct_policy: Option<Arc<model::DirectAccessPolicy>>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
     let path = req.uri().path().to_string();
+
+    // 内置 /healthz 与 /metrics：启动期定死，运行期只读，热路径零分支成本可忽略。
+    {
+        if cfg.proxy_server.healthz_enable.unwrap_or(true) {
+            let hz = cfg.proxy_server.healthz_path.as_deref().unwrap_or("/healthz");
+            if path == hz {
+                let node = cfg.proxy_server.node_name.as_deref().unwrap_or("unknown");
+                let ver = cfg.version.as_deref().unwrap_or("");
+                let metrics_on =
+                    cfg.proxy_server.metrics_enable && cfg.proxy_server.prometheus_enable;
+                let log_on = cfg
+                    .proxy_server
+                    .log
+                    .as_ref()
+                    .map(|l| l.enable)
+                    .unwrap_or(false);
+                let events_on = cfg.events.system.enable;
+                return Ok(json_response(format!(
+                    "{{\"status\":\"ok\",\"node\":\"{}\",\"version\":\"{}\",\"metrics\":\"{}\",\"log\":\"{}\",\"events\":\"{}\"}}",
+                    node.replace('"', ""),
+                    ver.replace('"', ""),
+                    if metrics_on { "on" } else { "off" },
+                    if log_on { "on" } else { "off" },
+                    if events_on { "on" } else { "off" }
+                )));
+            }
+        }
+        if cfg.proxy_server.metrics_enable && cfg.proxy_server.prometheus_enable {
+            let mp = cfg.proxy_server.metrics_path.as_deref().unwrap_or("/metrics");
+            if path == mp {
+                let body = {
+                    let g = state.read().await;
+                    g.metrics
+                        .render(cfg.proxy_server.node_name.as_deref().unwrap_or("unknown"))
+                };
+                return Ok(text_response(body));
+            }
+        }
+    }
+
+    let events = {
+        let g = state.read().await;
+        g.events.clone()
+    };
     let ws_cfg = cfg.proxy_server.ws_proxy.as_ref().filter(|c| c.enable);
     let ui_cfg = cfg.proxy_server.web_ui.as_ref().filter(|c| c.enable);
 
@@ -492,8 +709,18 @@ async fn route_http(
             };
             // 先按规则匹配；命中则经代理转发，未命中再走本地直连并做直连/白名单校验
             let mut ip = host.parse::<std::net::IpAddr>().ok();
-            let mut chosen = rules.select_rule(&host, port, ip);
-            if chosen.is_none() {
+            // 白名单优先直连：命中即跳过规则匹配
+            let prefer = proxy::prefer_direct(
+                cfg.proxy_server.allow_direct_access,
+                direct_policy.as_deref(),
+                &host,
+                port,
+                &mut ip,
+                dns.as_deref(),
+            )
+            .await;
+            let mut chosen = if prefer { None } else { rules.select_rule(&host, port, ip) };
+            if chosen.is_none() && !prefer {
                 if let Some(ref d) = dns {
                     if let Ok(Some(resolved)) = d.resolve_ip(&host).await {
                         tracing::info!("resolve domain {} to ip {}", host, resolved);
@@ -511,33 +738,19 @@ async fn route_http(
                         "direct access disabled by config",
                     ));
                 }
-                if let Some(ref w) = direct_whitelist {
-                    let check_ip = match ip {
-                        Some(i) => i,
-                        None => {
-                            match dns.as_ref() {
-                                Some(d) => match d.resolve_ip(&host).await {
-                                    Ok(Some(addr)) => addr,
-                                    _ => {
-                                        return Ok(ws_server::plain_response(
-                                            hyper::StatusCode::FORBIDDEN,
-                                            "could not resolve host for direct whitelist",
-                                        ));
-                                    }
-                                },
-                                None => {
-                                    return Ok(ws_server::plain_response(
-                                        hyper::StatusCode::FORBIDDEN,
-                                        "direct whitelist requires resolvable host",
-                                    ));
-                                }
-                            }
-                        }
-                    };
-                    if !w.allows(check_ip, port) {
+                if !prefer {
+                    if let Err(reason) = proxy::check_direct(
+                        direct_policy.as_deref(),
+                        &host,
+                        port,
+                        &mut ip,
+                        dns.as_deref(),
+                    )
+                    .await
+                    {
                         return Ok(ws_server::plain_response(
                             hyper::StatusCode::FORBIDDEN,
-                            "direct access not in whitelist",
+                            reason,
                         ));
                     }
                 }
@@ -553,6 +766,23 @@ async fn route_http(
                 .zip(ws_proxy_header.as_ref())
                 .map_or(false, |(a, b)| a == b);
             let version_for_tunnel = cfg.version.clone();
+            let ws_rule_label = chosen_rule
+                .as_ref()
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "direct".to_string());
+            let ws_target = chosen_rule.as_ref().map(|r| r.targets.clone());
+            let (ws_srv, ws_up) =
+                proxy::describe_upstream(ws_target.as_deref().unwrap_or(&[]), &host, port);
+            let ws_guard = events.conn(
+                client_addr.ip(),
+                crate::events::ClientProto::Ws,
+                ws_srv,
+                None,
+                &ws_rule_label,
+                ws_up,
+                &host,
+                port,
+            );
             // Manual upgrade so we get the raw stream for same-protocol raw relay.
             match ws_server::websocket_upgrade_manual(req) {
                 Ok((resp, on_upgrade)) => {
@@ -566,7 +796,7 @@ async fn route_http(
                             }
                         };
                         let stream = hyper_util::rt::TokioIo::new(upgraded);
-                        if let Err(e) = ws_server::serve_ws_tunnel_via_rule_or_direct_with_upgraded(
+                        match ws_server::serve_ws_tunnel_via_rule_or_direct_with_upgraded(
                             stream,
                             client_addr,
                             host,
@@ -575,10 +805,21 @@ async fn route_http(
                             chosen_rule,
                             same_protocol_downstream,
                             version_for_tunnel,
+                            ip,
                         )
                         .await
                         {
-                            tracing::warn!(%client_addr, "ws tunnel error: {e:#}");
+                            Ok(()) => {
+                                if let Some(g) = ws_guard {
+                                    g.finish(crate::events::Reason::Normal, 0, 0);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(g) = ws_guard {
+                                    g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                                }
+                                tracing::warn!(%client_addr, "ws tunnel error: {e:#}");
+                            }
                         }
                     });
                     return Ok(resp.map(|b| b.boxed()));
@@ -596,77 +837,6 @@ async fn route_http(
 
     if let Some(ui_cfg) = ui_cfg {
         if path.starts_with(&ui_cfg.path) {
-            // WebSSH WebSocket upgrade: {path}/webssh/{rule_name}/{tunnel_name}
-            let rest = path.strip_prefix(&ui_cfg.path).unwrap_or("").trim_start_matches('/');
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() >= 3 && parts[0] == "webssh" && is_ws_upgrade_request(&req) {
-                let rule_name = parts[1];
-                let tunnel_name = parts[2];
-                let auth_header = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok());
-                let Some(current_user) = ui::current_ui_user(auth_header, &users) else {
-                    let mut r = ws_server::plain_response(hyper::StatusCode::UNAUTHORIZED, "auth required");
-                    r.headers_mut().insert(
-                        hyper::header::WWW_AUTHENTICATE,
-                        hyper::header::HeaderValue::from_static("Basic realm=\"p-proxy\""),
-                    );
-                    return Ok(r);
-                };
-                if !current_user.is_admin && !current_user.allowed_rules.contains(rule_name) {
-                    return Ok(ws_server::plain_response(hyper::StatusCode::FORBIDDEN, "rule not allowed"));
-                }
-                let rule_cfg = cfg.proxy_server.rules.iter().find(|r| r.name == rule_name);
-                let endpoint = rule_cfg
-                    .and_then(|r| r.websocket_tunnel.as_ref())
-                    .and_then(|eps| eps.iter().find(|e| e.tunnel_name == tunnel_name));
-                let Some(endpoint) = endpoint else {
-                    return Ok(ws_server::plain_response(hyper::StatusCode::NOT_FOUND, "tunnel not found"));
-                };
-                if endpoint.type_ != TunnelType::Ssh {
-                    return Ok(ws_server::plain_response(
-                        hyper::StatusCode::NOT_FOUND,
-                        "tunnel is tcp type, use bind_address to connect",
-                    ));
-                }
-                let (target_host, target_port) = match endpoint.target.rfind(':') {
-                    Some(i) => {
-                        let host = endpoint.target[..i].to_string();
-                        let port: u16 = endpoint.target[i + 1..].parse().unwrap_or(22);
-                        (host, port)
-                    }
-                    None => (endpoint.target.clone(), 22u16),
-                };
-                let compiled_rule = match rules.rules.iter().find(|r| r.name == rule_name) {
-                    Some(r) => r.clone(),
-                    None => return Ok(ws_server::plain_response(hyper::StatusCode::BAD_REQUEST, "rule not compiled")),
-                };
-                let username = endpoint.user.as_deref().unwrap_or("root").to_string();
-                match ws_server::websocket_upgrade(req) {
-                    Ok((resp, ws)) => {
-                                tokio::spawn(async move {
-                                    if let Err(e) = ws_server::serve_webssh_with_connect(
-                                        ws,
-                                        compiled_rule,
-                                        target_host,
-                                        target_port,
-                                        username,
-                                    )
-                                    .await
-                                    {
-                                        tracing::info!("webssh error: {e:#}");
-                                    }
-                                });
-                        return Ok(resp.map(|b| b.boxed()));
-                    }
-                    Err(e) => {
-                        tracing::debug!("webssh ws upgrade error: {e:#}");
-                        return Ok(ws_server::plain_response(
-                            hyper::StatusCode::BAD_REQUEST,
-                            "ws upgrade failed",
-                        ));
-                    }
-                }
-            }
-
             match ui::handle_ui(req, state, &cfg, rules.as_ref(), &users, dns.as_deref(), &stats).await
             {
                 Ok(r) => return Ok(r),
@@ -692,15 +862,354 @@ async fn route_http(
         cfg.proxy_server.http_proxy_enable,
         cfg.proxy_server.https_proxy_enable,
         cfg.proxy_server.allow_direct_access,
-        direct_whitelist.as_deref(),
+        direct_policy.as_deref(),
+        &events,
     )
     .await
     {
         Ok(r) => Ok(r),
         Err(e) => {
             tracing::debug!("proxy err: {e:#}");
-            let msg = format!("proxy error: {e:#}");
+            let msg = format!("proxy error: {e:#} [node: {}]", node_name());
             Ok(ws_server::plain_response(hyper::StatusCode::BAD_GATEWAY, &msg))
         }
     }
+}
+
+
+/// 把新配置应用到运行态：校验 ->（可选）原子落盘 -> swap -> 事件参数热更。
+/// `persist=true` 用于 Web UI 保存；`persist=false` 用于 SIGHUP 重载（配置已在盘上，只应用不写盘）。
+
+/// UI 保存落盘：只替换页面能改的键，其余字节原样保留（注释、未知键、键顺序都不动）。
+fn persist_in_place(path: &str, merged: &config::Config) -> anyhow::Result<()> {
+    let base = std::fs::read_to_string(path).unwrap_or_default();
+    let doc = if base.trim().is_empty() {
+        serde_yaml::to_string(merged)?
+    } else {
+        merge_managed_keys(&base, merged)?
+    };
+    let tmp = format!("{}.tmp.{}", path, std::process::id());
+    std::fs::write(&tmp, doc)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 页面可改（热生效）的键集合。冷字段一律不碰：文件里写了什么就留什么。
+fn managed_proxy_keys(ps: &config::ProxyServerConfig) -> anyhow::Result<Vec<(&'static str, serde_yaml::Value)>> {
+    Ok(vec![
+        ("http_proxy_enable", serde_yaml::to_value(ps.http_proxy_enable)?),
+        ("https_proxy_enable", serde_yaml::to_value(ps.https_proxy_enable)?),
+        ("socks5_proxy_enable", serde_yaml::to_value(ps.socks5_proxy_enable)?),
+        ("allow_anonymous", serde_yaml::to_value(ps.allow_anonymous)?),
+        ("ws_proxy", serde_yaml::to_value(&ps.ws_proxy)?),
+        ("web_ui", serde_yaml::to_value(&ps.web_ui)?),
+        ("users", serde_yaml::to_value(&ps.users)?),
+        ("rules", serde_yaml::to_value(&ps.rules)?),
+        ("dns_domains", serde_yaml::to_value(&ps.dns_domains)?),
+        ("allow_direct_access", serde_yaml::to_value(ps.allow_direct_access)?),
+        ("direct_access_mode", serde_yaml::to_value(&ps.direct_access_mode)?),
+        ("direct_access_white_list", serde_yaml::to_value(&ps.direct_access_white_list)?),
+        ("direct_access_black_list", serde_yaml::to_value(&ps.direct_access_black_list)?),
+    ])
+}
+
+fn ide(l: &str) -> usize {
+    l.chars().take_while(|c| *c == ' ').count()
+}
+
+/// 找到顶层（相对 base_indent）键所在行号。
+fn find_key(lines: &[String], base_indent: usize, key: &str) -> Option<usize> {
+    for (i, l) in lines.iter().enumerate() {
+        if ide(l) != base_indent {
+            continue;
+        }
+        let t = l.trim_start();
+        if let Some(rest) = t.strip_prefix(key) {
+            if rest.starts_with(':') {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// 键块结束位置：继续包含空行、更深缩进行、以及同缩进的 "- " 列表项。
+fn block_end(lines: &[String], start: usize, base_indent: usize) -> usize {
+    let mut i = start + 1;
+    while i < lines.len() {
+        let l = &lines[i];
+        if l.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let ind = ide(l);
+        let is_item = l.trim_start().starts_with("- ");
+        if ind > base_indent || (ind == base_indent && is_item) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    while i > start + 1 && lines[i - 1].trim().is_empty() {
+        i -= 1;
+    }
+    i
+}
+
+/// 渲染 `key: value` 文本块（序列列表项与父键同缩进，映射子键缩进 +2）。
+fn render_key_block(indent: usize, key: &str, val: &serde_yaml::Value) -> anyhow::Result<String> {
+    let pad = " ".repeat(indent);
+    let body = serde_yaml::to_string(val)?;
+    let trimmed = body.trim_end();
+    if !trimmed.contains('\n') {
+        // 标量 / 空列表 / 空映射：单行内联写法
+        return Ok(format!("{pad}{key}: {trimmed}"));
+    }
+    let child = match val {
+        serde_yaml::Value::Sequence(_) => indent,
+        _ => indent + 2,
+    };
+    let mut out = format!("{pad}{key}:\n");
+    for l in trimmed.lines() {
+        out.push_str(&" ".repeat(child));
+        out.push_str(l);
+        out.push('\n');
+    }
+    Ok(out.trim_end_matches('\n').to_string())
+}
+
+fn merge_managed_keys(base: &str, merged: &config::Config) -> anyhow::Result<String> {
+    let managed = managed_proxy_keys(&merged.proxy_server)?;
+    let mut lines: Vec<String> = base.lines().map(|s| s.to_string()).collect();
+
+    let Some(ps_idx) = find_key(&lines, 0, "proxy_server") else {
+        // 结构不符（或文件是空壳）：退回整份序列化，保证能写出合法配置
+        return Ok(serde_yaml::to_string(merged)?);
+    };
+
+    for (key, val) in managed {
+        let rendered = render_key_block(2, key, &val)?;
+        let new_lines: Vec<String> = rendered.lines().map(|s| s.to_string()).collect();
+        match find_key(&lines, 2, key) {
+            Some(idx) => {
+                let end = block_end(&lines, idx, 2);
+                lines.splice(idx..end, new_lines);
+            }
+            None => {
+                // 文件里没有这个键：按邻居锚点插入（保持配置可读），没有锚点才追加到块尾
+                let anchor = match key {
+                    "direct_access_mode" | "direct_access_black_list" => "allow_direct_access",
+                    _ => "",
+                };
+                let at = find_key(&lines, 2, anchor)
+                    .map(|i| block_end(&lines, i, 2))
+                    .unwrap_or_else(|| block_end(&lines, ps_idx, 0));
+                lines.splice(at..at, new_lines);
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub(crate) async fn apply_runtime_config(
+    state: &AppState,
+    new_cfg: &config::Config,
+    persist: bool,
+) -> anyhow::Result<()> {
+    let (path, base) = {
+        let g = state.read().await;
+        (g.config_path.clone(), g.cfg.clone())
+    };
+
+    // 冷字段（监听/TLS/日志/指标/限额/节点名）必须重启生效：检测到改动直接拒绝，绝不做半截应用。
+    {
+        let mut changed: Vec<&str> = Vec::new();
+        let n = &new_cfg.proxy_server;
+        let b = &base.proxy_server;
+        if n.metrics_enable != b.metrics_enable { changed.push("metrics_enable"); }
+        if n.prometheus_enable != b.prometheus_enable { changed.push("prometheus_enable"); }
+        if n.metrics_path != b.metrics_path { changed.push("metrics_path"); }
+        if n.healthz_enable != b.healthz_enable { changed.push("healthz_enable"); }
+        if n.healthz_path != b.healthz_path { changed.push("healthz_path"); }
+        if n.max_conn != b.max_conn { changed.push("max_conn"); }
+        if n.node_name != b.node_name { changed.push("node_name"); }
+        if n.upstream_timeout_ms != b.upstream_timeout_ms { changed.push("upstream_timeout_ms"); }
+        if n.failover_switch_back_secs != b.failover_switch_back_secs { changed.push("failover_switch_back_secs"); }
+        if n.log.as_ref().map(|l| (&l.enable, &l.level, &l.path, &l.encoding, &l.rolling, &l.max_files))
+            != b.log.as_ref().map(|l| (&l.enable, &l.level, &l.path, &l.encoding, &l.rolling, &l.max_files)) {
+            changed.push("log");
+        }
+        if !changed.is_empty() {
+            anyhow::bail!(
+                "以下配置为启动期配置，不支持热部署，请重启进程后生效: {}",
+                changed.join(", ")
+            );
+        }
+    }
+
+    // 冷字段永远沿用运行中的值，UI 和 SIGHUP 都不能改。
+    let mut merged = new_cfg.clone();
+    merged.version = base.version.clone();
+    merged.proxy_server.bind_address = base.proxy_server.bind_address.clone();
+    merged.proxy_server.bind_port = base.proxy_server.bind_port;
+    merged.proxy_server.no_tls_enable = base.proxy_server.no_tls_enable;
+    merged.proxy_server.tls_enable = base.proxy_server.tls_enable;
+    merged.proxy_server.tls_cert_file = base.proxy_server.tls_cert_file.clone();
+    merged.proxy_server.tls_key_file = base.proxy_server.tls_key_file.clone();
+    merged.proxy_server.tls_bind_port = base.proxy_server.tls_bind_port;
+    merged.proxy_server.log = base.proxy_server.log.clone();
+
+    // 先校验、后落盘：校验失败时磁盘和内存都不动（原子生效，绝无半截配置）。
+    config::validate_config(&merged)?;
+    let users = users_by_name(parse_users(&merged.proxy_server.users));
+    let rules = parse_rules(&merged.proxy_server.rules)?;
+    let dns = if merged.proxy_server.dns_domains.is_empty() {
+        None
+    } else {
+        Some(Arc::new(DnsManager::new(parse_dns_groups(
+            &merged.proxy_server.dns_domains,
+        )?)?))
+    };
+    let direct_policy = {
+        let p = model::parse_direct_access_policy(
+            &merged.proxy_server.direct_access_mode,
+            &merged.proxy_server.direct_access_white_list,
+            &merged.proxy_server.direct_access_black_list,
+        )?;
+        if p.is_noop() { None } else { Some(Arc::new(p)) }
+    };
+
+    if persist {
+        // 落盘走“就地合并”：只替换页面能改的键，保留注释/未知键/键顺序，避免整份重写。
+        persist_in_place(&path, &merged)?;
+    }
+
+    let events = {
+        let mut g = state.write().await;
+        g.cfg = Arc::new(merged.clone());
+        g.users = Arc::new(users);
+        g.rules = Arc::new(CompiledRules::new(rules));
+        g.dns = dns;
+        g.direct_policy = direct_policy;
+        g.events.clone()
+    };
+    events.reconfigure(&merged.events);
+    Ok(())
+}
+
+fn spawn_signal_tasks(state: AppState) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        // SIGHUP：从磁盘重读配置，只应用不写盘；事件参数在批次边界切换。
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut hup = match signal(SignalKind::hangup()) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("SIGHUP handler init failed: {e}");
+                    return;
+                }
+            };
+            loop {
+                hup.recv().await;
+                match load_config(CONFIG_PATH) {
+                    Ok(new_cfg) => match apply_runtime_config(&st, &new_cfg, false).await {
+                        Ok(()) => tracing::info!("config reloaded (SIGHUP)"),
+                        Err(e) => tracing::warn!("SIGHUP reload rejected: {e:#}"),
+                    },
+                    Err(e) => tracing::warn!("SIGHUP reload: read config.yaml failed: {e:#}"),
+                }
+            }
+        });
+
+        // SIGTERM / Ctrl+C：先把事件队列冲干净再退出。
+        let st2 = state.clone();
+        tokio::spawn(async move {
+            let mut term = match signal(SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("SIGTERM handler init failed: {e}");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            tracing::info!("shutdown signal received");
+            let ev = { st2.read().await.events.clone() };
+            ev.shutdown();
+            std::process::exit(0);
+        });
+    }
+
+    #[cfg(not(unix))]
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let ev = { st.read().await.events.clone() };
+                ev.shutdown();
+                std::process::exit(0);
+            }
+        });
+    }
+}
+
+/// max_conn > 0 时构造全局连接信号量；0 表示不限制。
+fn make_conn_sem(max_conn: usize) -> Option<Arc<tokio::sync::Semaphore>> {
+    if max_conn == 0 {
+        None
+    } else {
+        Some(Arc::new(tokio::sync::Semaphore::new(max_conn)))
+    }
+}
+
+/// 尝试获取一个连接许可；返回 None 表示超过 max_conn，调用方应直接关闭连接。
+fn acquire_conn(
+    sem: &Option<Arc<tokio::sync::Semaphore>>,
+    state: &AppState,
+    addr: SocketAddr,
+) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+    match sem {
+        None => Some(None),
+        Some(s) => match Arc::clone(s).try_acquire_owned() {
+            Ok(p) => Some(Some(p)),
+            Err(_) => {
+                if let Ok(g) = state.try_read() {
+                    g.metrics.on_reject();
+                }
+                tracing::warn!(%addr, "max_conn reached, reject connection");
+                None
+            }
+        },
+    }
+}
+
+fn text_response(body: String) -> Response<BoxBody<Bytes, Infallible>> {
+    let full = http_body_util::Full::new(Bytes::from(body));
+    Response::builder()
+        .status(hyper::StatusCode::OK)
+        .header(
+            hyper::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(full.map_err(|e| match e {}).boxed())
+        .unwrap()
+}
+
+fn json_response(body: String) -> Response<BoxBody<Bytes, Infallible>> {
+    let full = http_body_util::Full::new(Bytes::from(body));
+    Response::builder()
+        .status(hyper::StatusCode::OK)
+        .header(hyper::header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(full.map_err(|e| match e {}).boxed())
+        .unwrap()
 }

@@ -15,7 +15,8 @@ pub async fn handle_socks5(
     dns: Option<&crate::dns::DnsManager>,
     stats: Option<&crate::stats::DailyStats>,
     allow_direct_access: bool,
-    direct_whitelist: Option<&DirectAccessWhitelist>,
+    direct_policy: Option<&crate::model::DirectAccessPolicy>,
+    events: &std::sync::Arc<crate::events::Events>,
 ) -> anyhow::Result<()> {
     // RFC1928 + RFC1929 (username/password).
     let ver = client.read_u8().await?;
@@ -126,16 +127,32 @@ pub async fn handle_socks5(
         s.incr(username_for_stats(&auth)).await;
     }
 
-    let mut chosen = rules.select_rule(&host, port, ip);
-    let mut resolved_ip = None;
-    if chosen.is_none() {
+    // 白名单优先直连：命中即跳过规则匹配
+    let mut policy_ip = ip;
+    let prefer = crate::proxy::prefer_direct(
+        allow_direct_access,
+        direct_policy,
+        &host,
+        port,
+        &mut policy_ip,
+        dns,
+    )
+    .await;
+
+    let mut chosen = if prefer { None } else { rules.select_rule(&host, port, ip) };
+    if chosen.is_none() && !prefer {
         if let Some(dns) = dns {
             if let Ok(Some(resolved)) = dns.resolve_ip(&host).await {
+                policy_ip = Some(resolved);
                 chosen = rules.select_rule(&host, port, Some(resolved));
-                resolved_ip = Some(String::from(resolved.to_string().clone()));
             }
         }
     }
+
+    let user_name = match &auth {
+        crate::auth::AuthResult::Anonymous => None,
+        crate::auth::AuthResult::User(u) => Some(u.name.as_str()),
+    };
 
     if let Some(rule) = chosen {
         if !is_rule_allowed(&auth, &rule.name) {
@@ -143,9 +160,21 @@ pub async fn handle_socks5(
             anyhow::bail!("rule not allowed");
         }
 
+        let (srv_proto, upstream_desc) = describe_upstream(rule.primary(), &host, port);
+        let mut guard = events.conn(
+            client_addr.ip(),
+            crate::events::ClientProto::Socks5,
+            srv_proto,
+            user_name,
+            &rule.name,
+            upstream_desc,
+            &host,
+            port,
+        );
+
         // 先连上游再回复 0x00，避免首包积压；上游建连加超时，超时则回 SOCKS5 错误避免浏览器一直等。
         const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-        match &rule.target {
+        let result: anyhow::Result<(u64, u64)> = match rule.primary() {
             UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
                 let connect_fut = async {
                     TcpStream::connect(format!("{up_host}:{up_port}")).await
@@ -191,8 +220,9 @@ pub async fn handle_socks5(
                     anyhow::bail!("upstream CONNECT failed: {}", resp_txt.lines().next().unwrap_or(""));
                 }
                 reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
-                let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-                Ok(())
+                let counts = copy_bidirectional(&mut client, &mut upstream).await?;
+            if let Some(m) = crate::metrics() { m.add_bytes(counts.0, counts.1); }
+                Ok(counts)
             }
             UpstreamTarget::Socks5Proxy { host: up_host, port: up_port } => {
                 let connect_fut = crate::socks5_upstream::connect_via_socks5_with_context(
@@ -215,8 +245,9 @@ pub async fn handle_socks5(
                     }
                 };
                 reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
-                let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-                Ok(())
+                let counts = copy_bidirectional(&mut client, &mut upstream).await?;
+            if let Some(m) = crate::metrics() { m.add_bytes(counts.0, counts.1); }
+                Ok(counts)
             }
             UpstreamTarget::WsProxy {
                 url_template,
@@ -224,48 +255,54 @@ pub async fn handle_socks5(
                 wss_ech,
             } => {
                 tunnel_via_ws_proxy(client, &host, port, url_template, headers, wss_ech.as_ref())
-                    .await
+                    .await?;
+                Ok((0, 0))
+            }
+        };
+        match &result {
+            Ok((a, b)) => {
+                if let Some(g) = guard.take() {
+                    g.finish(crate::events::Reason::Normal, *a, *b);
+                }
+            }
+            Err(_) => {
+                if let Some(g) = guard.take() {
+                    g.finish(crate::events::Reason::UpstreamErr, 0, 0);
+                }
             }
         }
-        .with_context(|| format!("socks5 tunnel to {host}:{port} for {client_addr}"))?;
+        result.with_context(|| format!("socks5 tunnel to {host}:{port} for {client_addr}"))?;
     } else {
         // Direct connect fallback：需通过直连开关与白名单校验
         if !allow_direct_access {
             reply_socks5(&mut client, 0x02, "0.0.0.0", 0).await?;
             anyhow::bail!("direct access disabled by config");
         }
-        if let Some(w) = direct_whitelist {
-            let check_ip = match ip {
-                Some(i) => i,
-                None => {
-                    if let Some(dns) = dns {
-                        match dns.resolve_ip(&host).await {
-                            Ok(Some(addr)) => addr,
-                            _ => {
-                                reply_socks5(&mut client, 0x02, "0.0.0.0", 0).await?;
-                                anyhow::bail!("could not resolve host for direct whitelist");
-                            }
-                        }
-                    } else {
-                        reply_socks5(&mut client, 0x02, "0.0.0.0", 0).await?;
-                        anyhow::bail!("direct whitelist requires resolvable host");
-                    }
-                }
-            };
-            if !w.allows(check_ip, port) {
+        if !prefer {
+            if let Err(reason) =
+                crate::proxy::check_direct(direct_policy, &host, port, &mut policy_ip, dns).await
+            {
                 reply_socks5(&mut client, 0x02, "0.0.0.0", 0).await?;
-                anyhow::bail!("direct access not in whitelist");
+                anyhow::bail!(reason);
             }
         }
-        if let Some(resolved_ip) = resolved_ip {
-            tracing::info!("direct connect resolved host: {} ip: {}", host, resolved_ip);
-            let mut upstream = TcpStream::connect(format!("{resolved_ip}:{port}")).await?;
-            reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
-            let _ = copy_bidirectional(&mut client, &mut upstream).await?;
-        } else {
-            let mut upstream = TcpStream::connect(format!("{host}:{port}")).await?;
-            reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
-            let _ = copy_bidirectional(&mut client, &mut upstream).await?;
+        let mut guard = events.conn(
+            client_addr.ip(),
+            crate::events::ClientProto::Socks5,
+            crate::events::ServerProto::Direct,
+            user_name,
+            "direct",
+            "DIRECT",
+            &host,
+            port,
+        );
+        // 优先用 dns_domains 组解析出的 IP 建连，未命中组/失败则回退系统 DNS
+        let mut upstream = crate::proxy::connect_direct(&host, port, policy_ip).await?;
+        reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
+        let (a, b) = copy_bidirectional(&mut client, &mut upstream).await?;
+        if let Some(m) = crate::metrics() { m.add_bytes(a, b); }
+        if let Some(g) = guard.take() {
+            g.finish(crate::events::Reason::Normal, a, b);
         }
         // Direct connect fallback：先连目标再回复
         // let mut upstream = TcpStream::connect(format!("{host}:{port}")).await?;
@@ -274,6 +311,28 @@ pub async fn handle_socks5(
     }
 
     Ok(())
+}
+
+
+/// 上游端点描述（脱敏）：只保留 scheme + host + port。
+fn describe_upstream(
+    target: &UpstreamTarget,
+    host: &str,
+    port: u16,
+) -> (crate::events::ServerProto, String) {
+    use crate::events::ServerProto;
+    match target {
+        UpstreamTarget::HttpProxy { host: h, port: p } => {
+            (ServerProto::HttpProxy, format!("http://{h}:{p}"))
+        }
+        UpstreamTarget::Socks5Proxy { host: h, port: p } => {
+            (ServerProto::Socks5Proxy, format!("socks5://{h}:{p}"))
+        }
+        UpstreamTarget::WsProxy { url_template, .. } => {
+            let rendered = url_template.replace("{domain}", &format!("{host}:{port}"));
+            (ServerProto::WsProxy, crate::events::safe_upstream(&rendered))
+        }
+    }
 }
 
 async fn reply_socks5(

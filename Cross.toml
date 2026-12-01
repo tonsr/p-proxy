@@ -1,0 +1,41 @@
+# cross 交叉编译配置：https://github.com/cross-rs/cross
+#
+# 依赖里需要现场编译 C/C++ 的只剩两处：
+#   rusqlite(bundled) -> 内置 SQLite amalgamation，需要 cc
+#   aws-lc-rs         -> rustls 的默认后端，需要 cmake + cc
+#
+# 已移除 ssh2 / libssh2，不再需要为目标架构现编 OpenSSL 与 zlib，
+# 也不需要把静态库塞进 target sysroot。cross 镜像里补装 cmake 即可。
+#
+# 用法：
+#   cross build --release --locked --target <target>
+
+[target.x86_64-unknown-linux-gnu]
+image = 'ghcr.io/cross-rs/x86_64-unknown-linux-gnu:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
+]
+
+[target.aarch64-unknown-linux-gnu]
+image = 'ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
+]
+
+[target.armv7-unknown-linux-gnueabihf]
+image = 'ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
+]
+
+[target.aarch64-linux-android]
+image = 'ghcr.io/cross-rs/aarch64-linux-android:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
+]
+
+[target.armv7-linux-androideabi]
+image = 'ghcr.io/cross-rs/armv7-linux-androideabi:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
+]

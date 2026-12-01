@@ -238,38 +238,16 @@ pub struct UserConfig {
     pub is_admin: bool,
 }
 
-/// 隧道类型：ssh = WebSSH 协议；tcp = 本地绑定端口，经代理转发到 target。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TunnelType {
-    Ssh,
-    Tcp,
-}
-
-impl Default for TunnelType {
-    fn default() -> Self {
-        TunnelType::Ssh
-    }
-}
-
-/// 隧道端点：WebSSH 或 TCP 隧道，tunnel_name 每条 rule 内唯一。
+/// 端口隧道端点：在本机 bind_address 上监听，经上游转发到 target。
+/// tunnel_name 在每条 rule 内唯一。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebsocketTunnelEndpoint {
     pub tunnel_name: String,
     pub name: String,
     pub target: String,
-    /// ssh = WebSSH；tcp = TCP 隧道，需配置 bind_address。
-    #[serde(default, rename = "type")]
-    pub type_: TunnelType,
-    /// TCP 类型时必填：本地监听地址，如 127.0.0.1:18889。
+    /// 本地监听地址，如 127.0.0.1:18889。缺失时该端点不会启动监听。
     #[serde(default, rename = "bind_address")]
     pub bind_address: Option<String>,
-    /// SSH 登录用户名，密码不配置，需在终端中手动输入。
-    #[serde(default)]
-    pub user: Option<String>,
-    /// 是否在访问时自动连接并尝试使用记录的握手信息。
-    #[serde(default, rename = "auto_connect")]
-    pub auto_connect: Option<bool>,
 }
 
 /// Optional Encrypted Client Hello (ECH) for rules whose target is `wss://...`.

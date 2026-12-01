@@ -15,14 +15,13 @@ mod metrics;
 mod ws_server;
 mod stats;
 
-use crate::config::{load_config, TunnelType};
+use crate::config::load_config;
 use crate::dns::{parse_dns_groups, DnsManager};
 use crate::model::{parse_rules, parse_users, users_by_name, CompiledRules};
 use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
-use hyper::header::AUTHORIZATION;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use std::net::SocketAddr;
@@ -31,7 +30,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use std::convert::Infallible;
-use hyper_tungstenite::is_upgrade_request as is_ws_upgrade_request;
 use hyper_util::rt::tokio::TokioIo;
 use tokio_rustls::TlsAcceptor;
 
@@ -144,9 +142,6 @@ async fn main() -> anyhow::Result<()> {
     for rule_cfg in &cfg.proxy_server.rules {
         let Some(ref endpoints) = rule_cfg.websocket_tunnel else { continue };
         for ep in endpoints {
-            if ep.type_ != TunnelType::Tcp {
-                continue;
-            }
             let Some(ref bind_addr_str) = ep.bind_address else {
                 tracing::warn!("tcp tunnel {} missing bind_address", ep.tunnel_name);
                 continue;

@@ -1,6 +1,6 @@
-use crate::config::{Config, DnsDomainConfig, RuleConfig, TunnelType, UserConfig, WebsocketTunnelEndpoint};
-use crate::dns::{parse_dns_groups, DnsManager};
-use crate::model::{parse_rules, parse_users, users_by_name, CompiledRules, Rule, UpstreamTarget, User};
+use crate::config::Config;
+use crate::dns::DnsManager;
+use crate::model::{CompiledRules, UpstreamTarget};
 use crate::stats::DailyStats;
 use crate::AppState;
 use bytes::Bytes;
@@ -54,15 +54,6 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-fn form_val(form: &str, key: &str) -> Option<String> {
-    let prefix = format!("{}=", key);
-    form.split('&')
-        .find(|kv| kv.starts_with(&prefix))
-        .and_then(|kv| kv.strip_prefix(&prefix))
-        .and_then(|v| urlencoding::decode(v).ok())
-        .map(|c| c.to_string())
-}
-
 fn resp_unauthorized() -> Response<BoxBody<Bytes, Infallible>> {
     let mut r = resp(StatusCode::UNAUTHORIZED, "unauthorized".to_string());
     r.headers_mut().insert(
@@ -110,43 +101,6 @@ const WEB_STATS: &str = include_str!("../web/stats.html");
 const WEB_LOGS: &str = include_str!("../web/logs.html");
 const WEB_CSS: &str = include_str!("../web/app.css");
 const WEB_JS: &str = include_str!("../web/app.js");
-
-fn layout(active: &str, title: &str, content: &str, flash: Option<(&str, bool)>) -> String {
-    let nav = [
-        ("/ui/config", "配置"),
-        ("/ui/stats", "统计"),
-        ("/ui/logs", "日志"),
-    ];
-    let mut nav_html = String::new();
-    for (href, label) in nav {
-        let is_active = active == href
-            || (matches!(active, "/ui" | "/ui/config") && href == "/ui/config");
-        nav_html.push_str(&format!(
-            r#"<a href="{}" class="{}">{}</a>"#,
-            href,
-            if is_active { "active" } else { "" },
-            label
-        ));
-    }
-    let flash_html = flash.map(|(msg, ok)| {
-        format!(
-            r#"<div class="flash {}">{}</div>"#,
-            if ok { "ok" } else { "err" },
-            html_escape(msg)
-        )
-    }).unwrap_or_default();
-    format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>{}</title><style>{}</style></head><body>
-<div class="sidebar"><a href="/ui">p-proxy</a>{}</div>
-<div class="main"><h1>{}</h1>{}{}</div></body></html>"#,
-        html_escape(title),
-        LAYOUT_CSS,
-        nav_html,
-        html_escape(title),
-        flash_html,
-        content
-    )
-}
 
 /// 保存并把「可热更」的部分换进运行态。
 ///
@@ -221,10 +175,7 @@ fn static_route(path: &str) -> Option<(String, &'static str)> {
             _ => return None,
         },
         None => {
-            if !matches!(
-                rest,
-                "config" | "stats" | "logs" | "rules" | "users" | "dns" | "basic" | "tunnels" | "check"
-            ) {
+            if !matches!(rest, "config" | "stats" | "logs") {
                 return None;
             }
             return Some((format!("{rest}.html"), "text/html; charset=utf-8"));
@@ -458,19 +409,6 @@ async fn save_config_text(state: &AppState, text: &str) -> Result<bool, String> 
     }
 }
 
-fn page_config(text: &str) -> String {
-    format!(
-        r#"<div class="card">
-<p class="hint">在线编辑 <code>config.yaml</code>。保存前会完整校验（解析 + 字段语义），任一失败不落盘、不部分生效；
-冷字段（监听地址/端口、TLS、日志、指标、max_conn、node_name、upstream_timeout_ms）写入后需重启进程才生效。</p>
-<form method="post" action="/ui/config" accept-charset="utf-8">
-<textarea name="yaml" spellcheck="false" rows="34" style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;line-height:1.55;padding:12px;border:1px solid #2a3546;border-radius:8px;background:#0f1419;color:#d6deeb;white-space:pre">{}</textarea>
-<p style="margin-top:12px"><button type="submit" class="btn">校验并保存</button></p>
-</form></div>"#,
-        html_escape(text)
-    )
-}
-
 pub async fn handle_ui(
     req: Request<hyper::body::Incoming>,
     state: AppState,
@@ -481,10 +419,9 @@ pub async fn handle_ui(
     stats: &DailyStats,
 ) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     let auth_header = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let current_user = match current_ui_user(auth_header, users) {
-        Some(u) => u,
-        None => return Ok(resp_unauthorized()),
-    };
+    if current_ui_user(auth_header, users).is_none() {
+        return Ok(resp_unauthorized());
+    }
 
     // web_ui.path 可配（默认 /ui）。内部逻辑统一按 /ui 处理，
     // 这里把真实前缀映射回 /ui，避免把前缀写死在各处路由判断里。
@@ -576,361 +513,12 @@ pub async fn handle_ui(
     }
 
 
-    // 配置保存（旧表单入口）：POST /ui/config，返回纯文本结果；新页面走 /ui/api/config
-    if path == "/ui/config" && req.method() == Method::POST {
-        if req.method() == Method::POST {
-            let body = req.collect().await?.to_bytes();
-            let form = String::from_utf8_lossy(&body).to_string();
-            let raw = form_val(&form, "yaml").unwrap_or_default();
-            let text = urlencoding::decode(&raw.replace('+', " "))
-                .map(|c| c.into_owned())
-                .unwrap_or(raw);
-            let cfg_path = {
-                let g = state.read().await;
-                g.config_path.clone()
-            };
-            let parsed: Result<Config, serde_yaml::Error> = serde_yaml::from_str(&text);
-            let new_cfg = match parsed {
-                Err(e) => {
-                    let loc = e
-                        .location()
-                        .map(|l| format!("第 {} 行第 {} 列: ", l.line() + 1, l.column() + 1))
-                        .unwrap_or_default();
-                    let msg = format!("YAML 解析失败 {} {}", loc, e);
-                    return Ok(resp(
-                        StatusCode::OK,
-                        layout("/ui/config", "配置", &page_config(&text), Some((&msg, false))),
-                    ));
-                }
-                Ok(c) => c,
-            };
-            if let Err(e) = crate::config::validate_config(&new_cfg) {
-                return Ok(resp(
-                    StatusCode::OK,
-                    layout(
-                        "/ui/config",
-                        "配置",
-                        &page_config(&text),
-                        Some((&format!("校验失败：{e}"), false)),
-                    ),
-                ));
-            }
-            // 先热应用（不落盘），成功与否都记录；再原子写盘（校验已过，不会出现半写）
-            let apply = crate::apply_runtime_config(&state, &new_cfg, false).await;
-            let tmp = format!("{cfg_path}.tmp{}", std::process::id());
-            if let Err(e) = std::fs::write(&tmp, &text) {
-                return Ok(resp(
-                    StatusCode::OK,
-                    layout(
-                        "/ui/config",
-                        "配置",
-                        &page_config(&text),
-                        Some((&format!("写入临时文件失败：{e}"), false)),
-                    ),
-                ));
-            }
-            if let Err(e) = std::fs::rename(&tmp, &cfg_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(resp(
-                    StatusCode::OK,
-                    layout(
-                        "/ui/config",
-                        "配置",
-                        &page_config(&text),
-                        Some((&format!("替换配置文件失败：{e}"), false)),
-                    ),
-                ));
-            }
-            let (msg, ok) = match apply {
-                Ok(()) => ("已保存并热生效".to_string(), true),
-                Err(e) => {
-                    let s = e.to_string();
-                    if s.contains("启动期配置") {
-                        (format!("已保存；需重启进程生效 —— {s}"), true)
-                    } else {
-                        (format!("已保存并写入，但热应用失败：{s}"), false)
-                    }
-                }
-            };
-            return Ok(resp(
-                StatusCode::OK,
-                layout("/ui/config", "配置", &page_config(&text), Some((&msg, ok))),
-            ));
-        }
-        let text = std::fs::read_to_string({
-            let g = state.read().await;
-            g.config_path.clone()
-        })
-        .unwrap_or_default();
-        return Ok(resp(
-            StatusCode::OK,
-            layout("/ui/config", "配置", &page_config(&text), None),
-        ));
-    }
-
-    // 已精简的旧页面统一落到配置页
-    if matches!(
-        path.as_str(),
-        "/ui/basic" | "/ui/rules" | "/ui/dns" | "/ui/users" | "/ui/tunnels" | "/ui/check"
-    ) {
-        let text = std::fs::read_to_string({
-            let g = state.read().await;
-            g.config_path.clone()
-        })
-        .unwrap_or_default();
-        return Ok(resp(
-            StatusCode::OK,
-            layout(
-                "/ui/config",
-                "配置",
-                &page_config(&text),
-                Some(("该页已精简，规则/用户/域名/隧道统一在 config.yaml 中维护", true)),
-            ),
-        ));
-    }
-
-    // POST save handlers (save and apply)
-    if req.method() == Method::POST {
-        let body = req.collect().await?.to_bytes();
-        let form = String::from_utf8_lossy(&body);
-
-        if path == "/ui/basic" || path.as_str() == "/ui" {
-            let mut new_cfg = cfg.clone();
-            fn has(form: &str, key: &str) -> bool {
-                form.split('&').any(|kv| kv == key || kv.starts_with(&format!("{}=", key)))
-            }
-            new_cfg.proxy_server.http_proxy_enable = has(&form, "http_proxy_enable");
-            new_cfg.proxy_server.https_proxy_enable = has(&form, "https_proxy_enable");
-            new_cfg.proxy_server.socks5_proxy_enable = has(&form, "socks5_proxy_enable");
-            new_cfg.proxy_server.allow_anonymous = has(&form, "allow_anonymous");
-            new_cfg.proxy_server.ws_proxy = Some(crate::config::WsProxyConfig {
-                enable: has(&form, "ws_proxy_enable"),
-                path: form_val(&form, "ws_proxy_path").unwrap_or_else(|| "/ws".to_string()),
-                token: form_val(&form, "ws_proxy_token").unwrap_or_default(),
-                rate_limit_per_minute: form_val(&form, "ws_proxy_rate_limit_per_minute")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0),
-            });
-            new_cfg.proxy_server.web_ui = Some(crate::config::WebUiConfig {
-                enable: has(&form, "web_ui_enable"),
-                path: form_val(&form, "web_ui_path").unwrap_or_else(|| "/ui".to_string()),
-                assets_dir: cfg
-                    .proxy_server
-                    .web_ui
-                    .as_ref()
-                    .and_then(|w| w.assets_dir.clone()),
-            });
-            // 监听/TLS/日志/审计存储属于冷字段：本页不提供，apply_config 会强制沿用运行中的值
-            match apply_config(&state, &new_cfg).await {
-                Ok(()) => {
-                    // 用运行中的配置重新渲染，避免回显旧快照（旧代码就是这里显示旧端口）
-                    let live = {
-                        let g = state.read().await;
-                        g.cfg.clone()
-                    };
-                    return Ok(resp(StatusCode::OK, layout("/ui", "基本配置", &page_basic(&live), Some(("已保存：立即生效项已应用", true)))));
-                }
-                Err(e) => return Ok(resp(StatusCode::OK, layout("/ui", "基本配置", &page_basic(cfg), Some((&e.to_string(), false))))),
-            }
-        }
-
-        if path.as_str() == "/ui/rules" {
-            let action = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "action").map(|(_,v)| v));
-            if action == Some("update") {
-                let edit_name = form_val(&form, "edit_name");
-                let name = form_val(&form, "name").unwrap_or_default();
-                let target = form_val(&form, "target").unwrap_or_default();
-                let domains = form_val(&form, "domains").unwrap_or_default();
-                if let Some(ref key) = edit_name && !name.is_empty() && !target.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    if let Some(pos) = new_cfg.proxy_server.rules.iter().position(|r| r.name == *key) {
-                        new_cfg.proxy_server.rules[pos] = RuleConfig {
-                            name: name.clone(),
-                            target,
-                            domains: if domains.is_empty() { None } else { Some(domains) },
-                            headers: new_cfg.proxy_server.rules[pos].headers.clone(),
-                            websocket_tunnel: new_cfg.proxy_server.rules[pos].websocket_tunnel.clone(),
-                            wss_ech: new_cfg.proxy_server.rules[pos].wss_ech.clone(),
-                        };
-                        match apply_config(&state, &new_cfg).await {
-                            Ok(()) => {
-                                let (cfg2, rules2) = { let g = state.read().await; (g.cfg.clone(), g.rules.clone()) };
-                                return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules2.rules, &cfg2, None), Some(("规则已更新并生效", true)))));
-                            }
-                            Err(e) => return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules.rules, cfg, edit_name.as_deref()), Some((&e.to_string(), false))))),
-                        }
-                    }
-                }
-            }
-            if action == Some("add") {
-                let name = form_val(&form, "name").unwrap_or_default();
-                let target = form_val(&form, "target").unwrap_or_default();
-                let domains = form_val(&form, "domains").unwrap_or_default();
-                if !name.is_empty() && !target.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.rules.push(RuleConfig {
-                        name,
-                        target,
-                        domains: if domains.is_empty() { None } else { Some(domains) },
-                        headers: None,
-                        websocket_tunnel: None,
-                        wss_ech: None,
-                    });
-                    match apply_config(&state, &new_cfg).await {
-                        Ok(()) => return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules.rules, cfg, None), Some(("规则已添加并生效", true))))),
-                        Err(e) => return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules.rules, cfg, None), Some((&e.to_string(), false))))),
-                    }
-                }
-            }
-            if let Some(del) = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "delete").map(|(_,v)| urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string())) {
-                let mut new_cfg = cfg.clone();
-                new_cfg.proxy_server.rules.retain(|r| r.name != del);
-                let _ = apply_config(&state, &new_cfg).await;
-                let (cfg2, rules2) = { let g = state.read().await; (g.cfg.clone(), g.rules.clone()) };
-                return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules2.rules, &cfg2, None), Some(("已删除并生效", true)))));
-            }
-        }
-
-        if path.as_str() == "/ui/dns" {
-            let action = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "action").map(|(_,v)| v));
-            if action == Some("update") {
-                let edit_name = form_val(&form, "edit_name");
-                let name = form_val(&form, "name").unwrap_or_default();
-                let domains = form_val(&form, "domains").unwrap_or_default();
-                let servers = form_val(&form, "servers").unwrap_or_default();
-                if let Some(ref key) = edit_name && !name.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    if let Some(pos) = new_cfg.proxy_server.dns_domains.iter().position(|d| d.name == *key) {
-                        new_cfg.proxy_server.dns_domains[pos] = DnsDomainConfig {
-                            name,
-                            domains: if domains.is_empty() { None } else { Some(domains) },
-                            servers: servers.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                        };
-                        if let Err(e) = apply_config(&state, &new_cfg).await {
-                            return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(cfg, edit_name.as_deref()), Some((&e.to_string(), false)))));
-                        }
-                        let g = state.read().await;
-                        return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(&g.cfg, None), Some(("已更新并生效", true)))));
-                    }
-                }
-            }
-            if action == Some("add") {
-                let name = form_val(&form, "name").unwrap_or_default();
-                let domains = form_val(&form, "domains").unwrap_or_default();
-                let servers = form_val(&form, "servers").unwrap_or_default();
-                if !name.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.dns_domains.push(DnsDomainConfig {
-                        name,
-                        domains: if domains.is_empty() { None } else { Some(domains) },
-                        servers: servers.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                    });
-                    match apply_config(&state, &new_cfg).await {
-                        Ok(()) => return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(cfg, None), Some(("已添加并生效", true))))),
-                        Err(e) => return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(cfg, None), Some((&e.to_string(), false))))),
-                    }
-                }
-            }
-            if let Some(del) = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "delete").map(|(_,v)| urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string())) {
-                let mut new_cfg = cfg.clone();
-                new_cfg.proxy_server.dns_domains.retain(|d| d.name != del);
-                let _ = apply_config(&state, &new_cfg).await;
-                let g = state.read().await;
-                return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(&g.cfg, None), Some(("已删除并生效", true)))));
-            }
-        }
-
-        if path.as_str() == "/ui/users" {
-            let action = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "action").map(|(_,v)| v));
-            if action == Some("update") {
-                let edit_name = form_val(&form, "edit_name");
-                let name = form_val(&form, "name").unwrap_or_default();
-                let password = form_val(&form, "password").unwrap_or_default();
-                let auth_rules = form_val(&form, "auth_rules");
-                let is_admin = form.split('&').any(|kv| kv == "is_admin=on" || kv == "is_admin=1");
-                if let Some(ref key) = edit_name && !name.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    if let Some(pos) = new_cfg.proxy_server.users.iter().position(|u| u.name == *key) {
-                        new_cfg.proxy_server.users[pos] = UserConfig {
-                            name,
-                            password: if password.is_empty() { new_cfg.proxy_server.users[pos].password.clone() } else { password },
-                            auth_rules,
-                            is_admin,
-                        };
-                        if let Err(e) = apply_config(&state, &new_cfg).await {
-                            return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(cfg, edit_name.as_deref()), Some((&e.to_string(), false)))));
-                        }
-                        let g = state.read().await;
-                        return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(&g.cfg, None), Some(("已更新并生效", true)))));
-                    }
-                }
-            }
-            if action == Some("add") {
-                let name = form_val(&form, "name").unwrap_or_default();
-                let password = form_val(&form, "password").unwrap_or_default();
-                let auth_rules = form_val(&form, "auth_rules");
-                let is_admin = form.split('&').any(|kv| kv == "is_admin=on" || kv == "is_admin=1");
-                if !name.is_empty() {
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.users.push(UserConfig {
-                        name,
-                        password,
-                        auth_rules,
-                        is_admin,
-                    });
-                    match apply_config(&state, &new_cfg).await {
-                        Ok(()) => return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(cfg, None), Some(("用户已添加并生效", true))))),
-                        Err(e) => return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(cfg, None), Some((&e.to_string(), false))))),
-                    }
-                }
-            }
-            if let Some(del) = form.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "delete").map(|(_,v)| urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string())) {
-                let mut new_cfg = cfg.clone();
-                new_cfg.proxy_server.users.retain(|u| u.name != del);
-                let _ = apply_config(&state, &new_cfg).await;
-                let g = state.read().await;
-                return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(&g.cfg, None), Some(("已删除并生效", true)))));
-            }
-        }
-    }
-
-    // GET pages
-    if path.as_str() == "/ui/stats" {
-        let items = stats.snapshot_today().await;
-        let mut list = String::new();
-        for (u, c) in items {
-            list.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", html_escape(&u), c));
-        }
-        let content = format!(r#"<div class="card"><h2>今日请求统计 (UTC)</h2><table><tr><th>用户</th><th>次数</th></tr>{}</table></div>"#, list);
-        return Ok(resp(StatusCode::OK, layout("/ui/stats", "统计", &content, None)));
-    }
-
-    if path.as_str() == "/ui/logs" {
-        const MAX_TAIL_LINES: usize = 500;
-        let log_path = cfg.proxy_server.log.as_ref().map(|l| l.path.as_str()).unwrap_or("proxy.log");
-        let content = match std::fs::read_to_string(log_path) {
-            Ok(s) => {
-                let lines: Vec<&str> = s.lines().collect();
-                let start = lines.len().saturating_sub(MAX_TAIL_LINES);
-                lines[start..].join("\n")
-            }
-            Err(e) => format!("(read error: {})", e),
-        };
-        let body = format!(
-            "<div class=\"card\"><h2>日志 (最近 {} 行)</h2><pre style=\"white-space:pre-wrap;font-size:12px;overflow:auto;max-height:70vh;\">{}</pre><p><a href=\"/ui/logs\" class=\"btn\">刷新</a></p></div>",
-            MAX_TAIL_LINES,
-            html_escape(&content)
-        );
-        return Ok(resp(StatusCode::OK, layout("/ui/logs", "日志", &body, None)));
-    }
-
-    if path.as_str() == "/ui/tunnels" {
-        let body = page_tunnels(cfg, current_user);
-        return Ok(resp(StatusCode::OK, layout("/ui/tunnels", "隧道端点", &body, None)));
-    }
-
+    // 代理目标检查：纯文本诊断输出，例 /ui/check?url=https://example.com
     if path.as_str() == "/ui/check" {
-        let raw = query.as_deref().unwrap_or("").split('&')
+        let raw = query
+            .as_deref()
+            .unwrap_or("")
+            .split('&')
             .find_map(|kv| {
                 let (k, v) = kv.split_once('=')?;
                 if k == "url" || k == "host" {
@@ -943,11 +531,10 @@ pub async fn handle_ui(
         let raw = raw.trim().to_string();
         let (host, port) = if raw.contains("://") {
             match Url::parse(&raw) {
-                Ok(u) => {
-                    let h = u.host_str().map(|s| s.to_string()).unwrap_or_default();
-                    let p = u.port().or(u.port_or_known_default()).unwrap_or(443);
-                    (h, p)
-                }
+                Ok(u) => (
+                    u.host_str().map(|s| s.to_string()).unwrap_or_default(),
+                    u.port().or(u.port_or_known_default()).unwrap_or(443),
+                ),
                 _ => (raw.clone(), 443u16),
             }
         } else if raw.is_empty() {
@@ -955,10 +542,11 @@ pub async fn handle_ui(
         } else {
             (raw.clone(), 443u16)
         };
-        let mut result = String::new();
-        result.push_str(r#"<div class="card"><h2>代理目标检查</h2><form method="GET" action="/ui/check"><label>URL 或 Host</label>"#);
-        result.push_str(&format!(r#"<input name="url" placeholder="https://example.com 或 example.com" value="{}" style="width:100%;max-width:32em;" /><button type="submit">检查</button></form>"#, html_escape(&raw)));
-        if !host.is_empty() {
+
+        let mut out = String::new();
+        if host.is_empty() {
+            out.push_str("用法: /ui/check?url=https://example.com\n");
+        } else {
             let ip = host.parse().ok();
             let mut chosen = rules.select_rule(&host, port, ip);
             let mut resolved_ip = None;
@@ -970,344 +558,38 @@ pub async fn handle_ui(
                     }
                 }
             }
-            result.push_str("<h3>结果</h3><pre>");
             if raw != host {
-                result.push_str(&format!("url = {}\n", html_escape(&raw)));
+                out.push_str(&format!("url = {raw}\n"));
             }
-            result.push_str(&format!("host = {}\n", host));
-            result.push_str(&format!("port = {}\n", port));
+            out.push_str(&format!("host = {host}\nport = {port}\n"));
             if let Some(ip) = resolved_ip {
-                result.push_str(&format!("dns_ip = {}\n", ip));
+                out.push_str(&format!("dns_ip = {ip}\n"));
             }
             match chosen {
                 Some(rule) => {
-                    result.push_str(&format!("rule = {}\n", rule.name));
+                    out.push_str(&format!("rule = {}\n", rule.name));
                     match rule.primary() {
                         UpstreamTarget::HttpProxy { host: h, port: p } => {
-                            result.push_str(&format!("target = HTTP {}:{}\n", h, p));
-                            let ok = tokio::net::TcpStream::connect(format!("{}:{}", h, p)).await.is_ok();
-                            result.push_str(&format!("connect_test = {}\n", if ok { "ok" } else { "fail" }));
+                            out.push_str(&format!("target = HTTP {h}:{p}\n"));
+                            let ok = tokio::net::TcpStream::connect(format!("{h}:{p}")).await.is_ok();
+                            out.push_str(&format!("connect_test = {}\n", if ok { "ok" } else { "fail" }));
                         }
                         UpstreamTarget::Socks5Proxy { host: h, port: p } => {
-                            result.push_str(&format!("target = SOCKS5 {}:{}\n", h, p));
-                            let ok = tokio::net::TcpStream::connect(format!("{}:{}", h, p)).await.is_ok();
-                            result.push_str(&format!("connect_test = {}\n", if ok { "ok" } else { "fail" }));
+                            out.push_str(&format!("target = SOCKS5 {h}:{p}\n"));
+                            let ok = tokio::net::TcpStream::connect(format!("{h}:{p}")).await.is_ok();
+                            out.push_str(&format!("connect_test = {}\n", if ok { "ok" } else { "fail" }));
                         }
                         UpstreamTarget::WsProxy { url_template, .. } => {
-                            result.push_str(&format!("target = WS {}\n", url_template));
-                            result.push_str("connect_test = (skipped)\n");
+                            out.push_str(&format!("target = WS {url_template}\nconnect_test = (skipped)\n"));
                         }
                     }
                 }
-                None => {
-                    result.push_str("rule = (none)\nfallback = direct\n");
-                }
-            }
-            result.push_str("</pre>");
-        }
-        result.push_str("</div>");
-        return Ok(resp(StatusCode::OK, layout("/ui/check", "检查", &result, None)));
-    }
-
-    if path.as_str() == "/ui/rules" {
-        let edit_name = query.as_deref().and_then(|q| q.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "edit").map(|(_,v)| urlencoding::decode(v).ok().map(|c| c.to_string())))).flatten();
-        if let Some(ref q) = query {
-            for kv in q.split('&') {
-                if let Some(("delete", v)) = kv.split_once('=') {
-                    let del = urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string();
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.rules.retain(|r| r.name != del);
-                    let _ = apply_config(&state, &new_cfg).await;
-                    let (cfg2, rules2) = { let g = state.read().await; (g.cfg.clone(), g.rules.clone()) };
-                    return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules2.rules, &cfg2, None), Some(("已删除并生效", true)))));
-                }
+                None => out.push_str("rule = (none)\nfallback = direct\n"),
             }
         }
-        return Ok(resp(StatusCode::OK, layout("/ui/rules", "规则管理", &page_rules(&rules.rules, cfg, edit_name.as_deref()), None)));
+        return Ok(text_resp(StatusCode::OK, out));
     }
 
-    if path.as_str() == "/ui/dns" {
-        let edit_name = query.as_deref().and_then(|q| q.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "edit").map(|(_,v)| urlencoding::decode(v).ok().map(|c| c.to_string())))).flatten();
-        if let Some(ref q) = query {
-            for kv in q.split('&') {
-                if let Some(("delete", v)) = kv.split_once('=') {
-                    let del = urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string();
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.dns_domains.retain(|d| d.name != del);
-                    let _ = apply_config(&state, &new_cfg).await;
-                    let g = state.read().await;
-                    return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(&g.cfg, None), Some(("已删除并生效", true)))));
-                }
-            }
-        }
-        return Ok(resp(StatusCode::OK, layout("/ui/dns", "域名解析", &page_dns(cfg, edit_name.as_deref()), None)));
-    }
-
-    if path.as_str() == "/ui/users" {
-        let edit_name = query.as_deref().and_then(|q| q.split('&').find_map(|kv| kv.split_once('=').filter(|(k,_)| *k == "edit").map(|(_,v)| urlencoding::decode(v).ok().map(|c| c.to_string())))).flatten();
-        if let Some(ref q) = query {
-            for kv in q.split('&') {
-                if let Some(("delete", v)) = kv.split_once('=') {
-                    let del = urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v)).to_string();
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.proxy_server.users.retain(|u| u.name != del);
-                    let _ = apply_config(&state, &new_cfg).await;
-                    let g = state.read().await;
-                    return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(&g.cfg, None), Some(("已删除并生效", true)))));
-                }
-            }
-        }
-        return Ok(resp(StatusCode::OK, layout("/ui/users", "用户管理", &page_users(cfg, edit_name.as_deref()), None)));
-    }
-
-    // /ui -> 基本配置
-    Ok(resp(StatusCode::OK, layout("/ui", "基本配置", &page_basic(cfg), None)))
-}
-
-fn page_basic(cfg: &Config) -> String {
-    let ps = &cfg.proxy_server;
-    let (ws_enable, ws_path, ws_token, ws_rate_limit) = ps.ws_proxy.as_ref()
-        .map(|w| (w.enable, w.path.as_str(), w.token.as_str(), w.rate_limit_per_minute))
-        .unwrap_or((false, "/ws", "", 0));
-    let (web_ui_enable, web_ui_path) = ps.web_ui.as_ref()
-        .map(|w| (w.enable, w.path.as_str()))
-        .unwrap_or((true, "/ui"));
-    format!(
-        r#"<form method="POST" action="/ui">
-<div class="card"><h2>代理开关（保存即生效）</h2>
-<label><input type="checkbox" name="http_proxy_enable" {} /> HTTP 代理</label><br/>
-<label><input type="checkbox" name="https_proxy_enable" {} /> HTTPS 代理</label><br/>
-<label><input type="checkbox" name="socks5_proxy_enable" {} /> SOCKS5 代理</label><br/>
-<label><input type="checkbox" name="allow_anonymous" {} /> 允许匿名</label><br/>
-</div>
-<div class="card"><h2>WS 代理服务端（保存即生效）</h2>
-<label><input type="checkbox" name="ws_proxy_enable" {} /> 启用</label><br/>
-<label>路径</label><input name="ws_proxy_path" value="{}" placeholder="/ws" />
-<label>token</label><input name="ws_proxy_token" value="{}" placeholder="连接校验 token" />
-<label>每分钟请求限制（0 不限制）</label><input name="ws_proxy_rate_limit_per_minute" type="number" min="0" value="{}" placeholder="0" />
-</div>
-<div class="card"><h2>Web UI（保存即生效）</h2>
-<label><input type="checkbox" name="web_ui_enable" {} /> 启用</label><br/>
-<label>路径</label><input name="web_ui_path" value="{}" placeholder="/ui" />
-</div>
-<p class="hint">端口 / 绑定地址 / TLS 证书 / 日志后端 / 审计存储等冷配置不在本页：改了必须重启容器才生效，请直接改 config.yaml。本页只列保存即生效项。</p>
-<button type="submit">保存（立即生效）</button>
-</form>"#,
-        if ps.http_proxy_enable { "checked" } else { "" },
-        if ps.https_proxy_enable { "checked" } else { "" },
-        if ps.socks5_proxy_enable { "checked" } else { "" },
-        if ps.allow_anonymous { "checked" } else { "" },
-        if ws_enable { "checked" } else { "" },
-        html_escape(ws_path),
-        html_escape(ws_token),
-        ws_rate_limit,
-        if web_ui_enable { "checked" } else { "" },
-        html_escape(web_ui_path),
-    )
-}
-
-fn page_tunnels(cfg: &Config, current_user: &User) -> String {
-    let mut rows = String::new();
-    for rule in &cfg.proxy_server.rules {
-        let allowed = current_user.is_admin || current_user.allowed_rules.contains(&rule.name);
-        if !allowed {
-            continue;
-        }
-        let Some(ref endpoints) = rule.websocket_tunnel else { continue };
-        for ep in endpoints {
-            let rule_enc = urlencoding::encode(&rule.name);
-            let tunnel_enc = urlencoding::encode(&ep.tunnel_name);
-            let type_str = match ep.type_ {
-                TunnelType::Ssh => "SSH",
-                TunnelType::Tcp => "TCP",
-            };
-            let action_cell = match ep.type_ {
-                TunnelType::Ssh => "-".to_string(),
-                TunnelType::Tcp => {
-                    let addr = ep
-                        .bind_address
-                        .as_deref()
-                        .unwrap_or("—")
-                        .to_string();
-                    format!(r#"<span title="连接此地址访问隧道">{}</span>"#, html_escape(&addr))
-                }
-            };
-            rows.push_str(&format!(
-                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
-                html_escape(&rule.name),
-                html_escape(&ep.name),
-                type_str,
-                html_escape(&ep.tunnel_name),
-                html_escape(&ep.target),
-                action_cell,
-            ));
-        }
-    }
-    if rows.is_empty() {
-        return r#"<div class="card"><h2>隧道端点</h2><p>暂无可见隧道端点，或当前用户无权限。</p></div>"#.to_string();
-    }
-    format!(
-        r#"<div class="card"><h2>隧道端点</h2><table><thead><tr><th>规则</th><th>名称</th><th>类型</th><th>端点ID</th><th>目标</th><th>操作 / 绑定地址</th></tr></thead><tbody>{}</tbody></table></div>"#,
-        rows
-    )
-}
-
-fn page_rules(rules: &[Rule], cfg: &Config, edit_name: Option<&str>) -> String {
-    let mut rows = String::new();
-    for r in rules {
-        let target_str = r
-            .targets
-            .iter()
-            .map(|t| match t {
-                UpstreamTarget::HttpProxy { host, port } => format!("HTTP {}:{}", host, port),
-                UpstreamTarget::Socks5Proxy { host, port } => format!("SOCKS5 {}:{}", host, port),
-                UpstreamTarget::WsProxy { url_template, .. } => format!("WS {}", url_template),
-            })
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{}</td><td><a href="?edit={}" class="edt">编辑</a><a href="?delete={}" class="del" onclick="return confirm('删除?')">删除</a></td></tr>"#,
-            html_escape(&r.name),
-            html_escape(&target_str),
-            urlencoding::encode(&r.name),
-            urlencoding::encode(&r.name),
-        ));
-    }
-    let form_title = edit_name.map(|_| "编辑规则").unwrap_or("添加规则");
-    let (form_edit_hidden, form_name_val, form_target_val, form_domains_val) = if let Some(name) = edit_name {
-        let rc = cfg.proxy_server.rules.iter().find(|r| r.name == name);
-        let (target, domains) = rc.map(|r| (r.target.as_str(), r.domains.as_deref().unwrap_or(""))).unwrap_or(("", ""));
-        (
-            format!(r#"<input type="hidden" name="action" value="update" /><input type="hidden" name="edit_name" value="{}" />"#, html_escape(name)),
-            html_escape(name),
-            html_escape(target),
-            html_escape(domains),
-        )
-    } else {
-        (
-            r#"<input type="hidden" name="action" value="add" />"#.to_string(),
-            "".to_string(),
-            "".to_string(),
-            "".to_string(),
-        )
-    };
-    format!(
-        r#"<div class="card"><h2>现有规则</h2><table><tr><th>名称</th><th>目标</th><th></th></tr>{}</table></div>
-<div class="card"><h2>{}</h2><form method="POST" action="/ui/rules">
-{}<label>名称</label><input name="name" required placeholder="如 prod" value="{}" {} />
-<label>目标 (HTTP 1.2.3.4:8080 / SOCKS5 1.2.3.4:1080 / wss://...)</label><input name="target" required placeholder="SOCKS5 10.1.1.91:6001" value="{}" />
-<label>domains (逗号或换行，支持 host:port)</label><textarea name="domains" placeholder="192.168.1.1, *.example.com">{}</textarea>
-<button type="submit">{}</button>
-</form></div>"#,
-        rows,
-        form_title,
-        form_edit_hidden,
-        form_name_val,
-        if edit_name.is_some() { "readonly" } else { "" },
-        form_target_val,
-        form_domains_val,
-        if edit_name.is_some() { "更新并应用" } else { "添加并应用" }
-    )
-}
-
-fn page_dns(cfg: &Config, edit_name: Option<&str>) -> String {
-    let mut rows = String::new();
-    for d in &cfg.proxy_server.dns_domains {
-        let servers = d.servers.join(", ");
-        rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{}</td><td>{}</td><td><a href="?edit={}" class="edt">编辑</a> <a href="?delete={}" class="del" onclick="return confirm('删除?')">删除</a></td></tr>"#,
-            html_escape(&d.name),
-            html_escape(d.domains.as_deref().unwrap_or("")),
-            html_escape(&servers),
-            urlencoding::encode(&d.name),
-            urlencoding::encode(&d.name),
-        ));
-    }
-    let form_title = edit_name.map(|_| "编辑解析组").unwrap_or("添加解析组");
-    let (form_edit_hidden, form_name_val, form_domains_val, form_servers_val) = if let Some(name) = edit_name {
-        let dc = cfg.proxy_server.dns_domains.iter().find(|d| d.name == name);
-        let (domains, servers) = dc.map(|d| (d.domains.as_deref().unwrap_or(""), d.servers.join("\n"))).unwrap_or(("", String::new()));
-        (
-            format!(r#"<input type="hidden" name="action" value="update" /><input type="hidden" name="edit_name" value="{}" />"#, html_escape(name)),
-            html_escape(name),
-            html_escape(domains),
-            html_escape(&servers),
-        )
-    } else {
-        (
-            r#"<input type="hidden" name="action" value="add" />"#.to_string(),
-            "".to_string(),
-            "".to_string(),
-            "".to_string(),
-        )
-    };
-    format!(
-        r#"<div class="card"><h2>域名解析组</h2><table><tr><th>名称</th><th>domains</th><th>servers</th><th></th></tr>{}</table></div>
-<div class="card"><h2>{}</h2><form method="POST" action="/ui/dns">
-{}<label>名称</label><input name="name" required value="{}" {} />
-<label>domains (一行一个或逗号分隔)</label><textarea name="domains" placeholder="*.example.com">{}</textarea>
-<label>servers (一行一个，如 8.8.8.8:53)</label><textarea name="servers" placeholder="8.8.8.8:53">{}</textarea>
-<button type="submit">{}</button>
-</form></div>"#,
-        rows,
-        form_title,
-        form_edit_hidden,
-        form_name_val,
-        if edit_name.is_some() { "readonly" } else { "" },
-        form_domains_val,
-        form_servers_val,
-        if edit_name.is_some() { "更新并应用" } else { "添加并应用" }
-    )
-}
-
-fn page_users(cfg: &Config, edit_name: Option<&str>) -> String {
-    let mut rows = String::new();
-    for u in &cfg.proxy_server.users {
-        rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>***</td><td>{}</td><td>{}</td><td><a href="?edit={}" class="edt">编辑</a> <a href="?delete={}" class="del" onclick="return confirm('删除?')">删除</a></td></tr>"#,
-            html_escape(&u.name),
-            html_escape(u.auth_rules.as_deref().unwrap_or("")),
-            if u.is_admin { "是" } else { "否" },
-            urlencoding::encode(&u.name),
-            urlencoding::encode(&u.name),
-        ));
-    }
-    let form_title = edit_name.map(|_| "编辑用户").unwrap_or("添加用户");
-    let (form_edit_hidden, form_name_val, form_auth_rules_val, form_is_admin_checked) = if let Some(name) = edit_name {
-        let uc = cfg.proxy_server.users.iter().find(|u| u.name == name);
-        let (auth_rules, is_admin) = uc.map(|u| (u.auth_rules.as_deref().unwrap_or(""), u.is_admin)).unwrap_or(("", false));
-        (
-            format!(r#"<input type="hidden" name="action" value="update" /><input type="hidden" name="edit_name" value="{}" />"#, html_escape(name)),
-            html_escape(name),
-            html_escape(auth_rules),
-            if is_admin { r#" checked="checked""# } else { "" },
-        )
-    } else {
-        (
-            r#"<input type="hidden" name="action" value="add" />"#.to_string(),
-            "".to_string(),
-            "".to_string(),
-            "",
-        )
-    };
-    format!(
-        r#"<div class="card"><h2>用户列表</h2><table><tr><th>用户名</th><th>密码</th><th>auth_rules</th><th>管理员</th><th></th></tr>{}</table></div>
-<div class="card"><h2>{}</h2><form method="POST" action="/ui/users">
-{}<label>用户名</label><input name="name" required value="{}" {} />
-<label>密码</label><input name="password" type="password" placeholder="{}" {} />
-<label>auth_rules (逗号分隔规则名)</label><input name="auth_rules" placeholder="prod, outer" value="{}" />
-<label><input type="checkbox" name="is_admin"{} /> 管理员</label><br/>
-<button type="submit">{}</button>
-</form></div>"#,
-        rows,
-        form_title,
-        form_edit_hidden,
-        form_name_val,
-        if edit_name.is_some() { "readonly" } else { "" },
-        if edit_name.is_some() { "留空不修改" } else { "" },
-        if edit_name.is_some() { "" } else { "required" },
-        form_auth_rules_val,
-        form_is_admin_checked,
-        if edit_name.is_some() { "更新并应用" } else { "添加并应用" }
-    )
+    // 未命中：不再用旧页面兜底
+    Ok(text_resp(StatusCode::NOT_FOUND, "not found".to_string()))
 }

@@ -39,16 +39,22 @@ release 构建下常驻内存十几 MB 量级；启动期内存峰值属于一�
 
 | 平台 | 目标三元组 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | glibc，主流发行版 / 容器 |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | glibc 动态，Debian 11+ / Ubuntu 20.04+ |
 | Linux aarch64 | `aarch64-unknown-linux-gnu` | 树莓派 4/5、ARM 服务器、香橙派 |
-| Linux armv7 | `armv7-unknown-linux-gnueabihf` | 树莓派 2/3、老式 ARM 盒子和路由器 |
+| Linux armv7 | `armv7-unknown-linux-gnueabihf` | 树莓派 2/3 等 glibc 系统 |
+| Linux x86_64 静态 | `x86_64-unknown-linux-musl` | 零依赖，任意发行版 / 容器 |
+| Linux aarch64 静态 | `aarch64-unknown-linux-musl` | 零依赖，老 ARM 系统 / OpenWrt |
+| Linux armv7 静态 | `armv7-unknown-linux-musleabihf` | 零依赖，老式 ARM 盒子和路由器 |
 | macOS Apple Silicon | `aarch64-apple-darwin` | M 系列 |
 | macOS Intel | `x86_64-apple-darwin` | Intel Mac |
 | Windows x86_64 | `x86_64-pc-windows-gnu` | 免安装 exe，无外部运行库依赖 |
 | Android arm64 | `aarch64-linux-android` | Termux 里直接跑，见下方说明 |
 | Android arm | `armv7-linux-androideabi` | 32 位 Android / 老盒子 |
 
-各平台产物都是单一可执行文件，目标机无需安装 `libssl-dev`——依赖链里已经没有 OpenSSL。
+Linux 提供两套：`*-gnu` 动态链接 glibc，体积小；`*-musl` 完全静态，拷过去就能跑，任何发行版都不挑 glibc 版本。
+两者都不需要目标机安装 `libssl-dev`——依赖链里已经没有 OpenSSL。
+
+> musl 静态版的 `getaddrinfo` 不读 `/etc/nsswitch.conf`，与 glibc 行为不同。本项目域名解析走内置 `hickory-resolver`，常规代理与隧道场景不受影响；只有直连白名单里直接写域名（而非 IP）时才可能出现解析差异。
 
 所有平台能力一致：代理与规则分流、TCP 隧道、Web UI、WSS 出口。SSH 终端不在本程序内提供，用系统 ssh 客户端走 TCP 隧道即可。
 

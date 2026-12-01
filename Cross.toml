@@ -39,3 +39,26 @@ image = 'ghcr.io/cross-rs/armv7-linux-androideabi:main'
 pre-build = [
     'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config',
 ]
+
+# ---------------------------------------------------------------------------
+# musl 静态目标：产物不依赖目标机 glibc，老发行版 / OpenWrt / 容器可直接跑。
+# cross 的 musl 镜像自带 musl-gcc，补装 cmake/perl/make 供 aws-lc-rs 用。
+# ---------------------------------------------------------------------------
+
+[target.x86_64-unknown-linux-musl]
+image = 'ghcr.io/cross-rs/x86_64-unknown-linux-musl:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config perl make',
+]
+
+[target.aarch64-unknown-linux-musl]
+image = 'ghcr.io/cross-rs/aarch64-unknown-linux-musl:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config perl make',
+]
+
+[target.armv7-unknown-linux-musleabihf]
+image = 'ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:main'
+pre-build = [
+    'apt-get update -y && apt-get install -y --no-install-recommends cmake pkg-config perl make',
+]

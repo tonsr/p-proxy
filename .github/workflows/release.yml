@@ -15,11 +15,12 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Linux: 全部走 cross 镜像
+  # Linux: 全部走 cross 镜像，同时产出 glibc 动态与 musl 静态两套
   # 依赖里需要现场编译 C/C++ 的只剩两处：
   #   rusqlite(bundled) -> 内置 SQLite amalgamation，需要 cc
   #   aws-lc-rs         -> rustls 的默认后端，需要 cmake + cc
-  # 已移除 ssh2/libssh2，因此不再需要为目标架构现编 OpenSSL / zlib。
+  # 已移除 ssh2/libssh2，因此不再需要为目标架构现编 OpenSSL / zlib，
+  # 也正因为这条 C 依赖链没了，musl 静态目标才重新可用。
   # ---------------------------------------------------------------------------
   linux:
     name: linux-${{ matrix.target }}
@@ -28,9 +29,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # ---- glibc 动态链接：标准发行版（Debian 11+ / Ubuntu 20.04+），体积略小 ----
           - target: x86_64-unknown-linux-gnu
           - target: aarch64-unknown-linux-gnu
           - target: armv7-unknown-linux-gnueabihf
+          # ---- musl 静态链接：零依赖单文件，老发行版 / OpenWrt / 容器通吃 ----
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+          - target: armv7-unknown-linux-musleabihf
     steps:
       - uses: actions/checkout@v4
 

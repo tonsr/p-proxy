@@ -786,7 +786,7 @@ function initConfig() {
     if (seen.users) counts.push('用户 ' + seen.users + ' 个');
     if (seen.dns_domains) counts.push('域名分组 ' + seen.dns_domains + ' 个');
     document.getElementById('readonlyHint').innerHTML = counts.length
-      ? '用户与域名分组这类列表结构不在表单里编辑，请切到 YAML 视图或用户／域名管理。'
+      ? '用户与域名分组这类列表结构不在表单里编辑，请切到 YAML 视图修改。'
       : '';
   }
 

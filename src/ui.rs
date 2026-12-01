@@ -494,6 +494,30 @@ pub async fn handle_ui(
         .as_ref()
         .map(|w| w.path.trim().trim_end_matches('/').to_string())
         .unwrap_or_else(|| "/ui".to_string());
+    // 目录入口必须带尾斜杠。
+    // 页面里资源是相对路径（app.css / app.js），<base> 由内联 JS 注入，但浏览器的
+    // preload scanner 会在执行任何 JS 之前先扫描文档并抢跑发起资源请求 —— 此时基准
+    // URL 还是 /ui，于是 app.css 被解析成 /app.css，拿不到真实资源。
+    // /ui/config、/ui/stats 这类多段路径能靠 location.pathname 反推出前缀，不受影响；
+    // 只有 /ui 与 /ui/index.html 两个入口会坏，这里统一 301 到 /ui/。
+    if !ui_prefix.is_empty() && ui_prefix != "/" {
+        let orig = req.uri().path();
+        if orig == ui_prefix || orig == format!("{}/index.html", ui_prefix) {
+            let mut loc = format!("{}/", ui_prefix);
+            if let Some(q) = req.uri().query() {
+                loc.push('?');
+                loc.push_str(q);
+            }
+            return Ok(Response::builder()
+                .status(StatusCode::MOVED_PERMANENTLY)
+                .header("location", loc)
+                .header("content-length", "0")
+                .header("cache-control", "no-store")
+                .body(http_body_util::Empty::<Bytes>::new().boxed())
+                .unwrap());
+        }
+    }
+
     let path: String = {
         let raw = req.uri().path().trim_end_matches('/');
         let raw = if raw.is_empty() { "/" } else { raw };

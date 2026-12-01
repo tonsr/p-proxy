@@ -84,6 +84,102 @@ pub(crate) struct AppStateInner {
     pub events: Arc<events::Events>,
     /// 运行指标（metrics_enable 关闭时所有累加空转）。
     pub metrics: Arc<metrics::Metrics>,
+    /// 端口隧道监听句柄（key = "规则名|隧道名"）。保存配置时按需增删，使隧道热生效。
+    pub tunnels: std::collections::HashMap<String, TunnelHandle>,
+}
+
+/// 端口隧道的运行规格：一条隧道 = 本地监听地址 + 经某规则转发到某目标。
+#[derive(Clone)]
+pub(crate) struct TunnelSpec {
+    pub key: String,
+    pub rule_name: String,
+    pub bind_addr: SocketAddr,
+    pub target_host: String,
+    pub target_port: u16,
+    pub rule: model::Rule,
+}
+
+impl TunnelSpec {
+    /// 端点是否等价：等价则无需重启监听。
+    fn same_endpoint(&self, o: &TunnelSpec) -> bool {
+        self.bind_addr == o.bind_addr
+            && self.target_host == o.target_host
+            && self.target_port == o.target_port
+            && self.rule_name == o.rule_name
+    }
+}
+
+/// 运行中的隧道：规格 + 监听任务句柄。句柄 abort 即停止监听并释放端口。
+/// 句柄用 Arc 包一层，便于随 AppStateInner 一起 Clone。
+#[derive(Clone)]
+pub(crate) struct TunnelHandle {
+    pub spec: TunnelSpec,
+    pub handle: std::sync::Arc<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+/// 从配置推导需要运行的隧道集合（跳过缺 bind_address、格式错误、找不到规则的条目）。
+fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpec> {
+    let mut out = Vec::new();
+    for rule_cfg in &cfg.proxy_server.rules {
+        let Some(ref endpoints) = rule_cfg.tunnels else { continue };
+        for ep in endpoints {
+            let Some(ref bind_addr_str) = ep.bind_address else {
+                tracing::warn!("tcp tunnel {} missing bind_address", ep.tunnel_name);
+                continue;
+            };
+            let bind_addr: SocketAddr = match bind_addr_str.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(
+                        "tcp tunnel {} invalid bind_address {}: {}",
+                        ep.tunnel_name,
+                        bind_addr_str,
+                        e
+                    );
+                    continue;
+                }
+            };
+            let (target_host, target_port) = match ep.target.rfind(':') {
+                Some(i) => {
+                    let host = ep.target[..i].to_string();
+                    let port: u16 = ep.target[i + 1..].parse().unwrap_or(22);
+                    (host, port)
+                }
+                None => (ep.target.clone(), 22u16),
+            };
+            let Some(rule) = compiled.rules.iter().find(|r| r.name == rule_cfg.name).cloned() else {
+                tracing::warn!("tcp tunnel {}: rule {} 不存在，跳过", ep.tunnel_name, rule_cfg.name);
+                continue;
+            };
+            out.push(TunnelSpec {
+                key: format!("{}|{}", rule_cfg.name, ep.tunnel_name),
+                rule_name: rule_cfg.name.clone(),
+                bind_addr,
+                target_host,
+                target_port,
+                rule,
+            });
+        }
+    }
+    out
+}
+
+/// 同步 bind 后交所有权给监听任务；bind 失败直接报错，便于 UI 保存时立即发现端口冲突。
+fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> anyhow::Result<TunnelHandle> {
+    let std_listener = std::net::TcpListener::bind(spec.bind_addr)
+        .with_context(|| format!("bind {} for tunnel {}", spec.bind_addr, spec.key))?;
+    std_listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(std_listener)?;
+    let bind_addr = spec.bind_addr;
+    let rule = spec.rule.clone();
+    let (host, port) = (spec.target_host.clone(), spec.target_port);
+    let handle = tokio::spawn(run_tcp_tunnel_listener(
+        listener, bind_addr, rule, host, port, events,
+    ));
+    Ok(TunnelHandle {
+        spec,
+        handle: std::sync::Arc::new(handle),
+    })
 }
 
 /// Shared state: UI can replace cfg/users/rules/dns on save; workers read via clone.
@@ -136,60 +232,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut has_endpoint = false;
-
-    // TCP tunnel listeners (type=tcp): bind bind_address, forward to target via rule. Spawn before moving rules into state.
-    for rule_cfg in &cfg.proxy_server.rules {
-        let Some(ref endpoints) = rule_cfg.tunnels else { continue };
-        for ep in endpoints {
-            let Some(ref bind_addr_str) = ep.bind_address else {
-                tracing::warn!("tcp tunnel {} missing bind_address", ep.tunnel_name);
-                continue;
-            };
-            let bind_addr: SocketAddr = match bind_addr_str.parse() {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::warn!(
-                        "tcp tunnel {} invalid bind_address {}: {}",
-                        ep.tunnel_name,
-                        bind_addr_str,
-                        e
-                    );
-                    continue;
-                }
-            };
-            let (target_host, target_port) = match ep.target.rfind(':') {
-                Some(i) => {
-                    let host = ep.target[..i].to_string();
-                    let port: u16 = ep.target[i + 1..].parse().unwrap_or(22);
-                    (host, port)
-                }
-                None => (ep.target.clone(), 22u16),
-            };
-            let Some(compiled_rule) = rules.rules.iter().find(|r| r.name == rule_cfg.name).cloned() else {
-                continue;
-            };
-            let rule_name = rule_cfg.name.clone();
-            let tunnel_name = ep.tunnel_name.clone();
-            let events_for_listener = Arc::clone(&events);
-            tokio::spawn(async move {
-                if let Err(e) = run_tcp_tunnel_listener(
-                    bind_addr,
-                    compiled_rule,
-                    target_host,
-                    target_port,
-                    events_for_listener,
-                )
-                .await
-                {
-                    tracing::warn!("tcp tunnel {}:{} error: {e:#}", rule_name, tunnel_name);
-                }
-            });
-        }
-        if endpoints.len() > 0 {
-            has_endpoint = true;
+    let mut tunnel_handles: std::collections::HashMap<String, TunnelHandle> =
+        std::collections::HashMap::new();
+    for spec in tunnel_specs(&cfg, &rules) {
+        let key = spec.key.clone();
+        match spawn_tunnel(spec, Arc::clone(&events)) {
+            Ok(h) => {
+                tunnel_handles.insert(key, h);
+            }
+            Err(e) => tracing::warn!("tcp tunnel {}: {e:#}", key),
         }
     }
+    let has_endpoint = !tunnel_handles.is_empty();
 
     let direct_policy = {
         let p = model::parse_direct_access_policy(
@@ -213,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
             .get()
             .cloned()
             .unwrap_or_else(|| Arc::new(metrics::Metrics::new(false))),
+        tunnels: tunnel_handles,
     };
     let state: AppState = Arc::new(RwLock::new(inner));
 
@@ -415,13 +470,13 @@ fn init_logging(cfg: &config::Config) -> anyhow::Result<()> {
 
 /// 在 bind_addr 上监听，每接受一个连接则经 rule 代理连到 target，并双向转发。
 async fn run_tcp_tunnel_listener(
+    listener: TcpListener,
     bind_addr: SocketAddr,
     rule: model::Rule,
     target_host: String,
     target_port: u16,
     events: Arc<events::Events>,
 ) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(bind_addr).await?;
     tracing::info!(%bind_addr, "tcp tunnel listening");
     loop {
         let (mut client_stream, client_addr) = listener.accept().await?;
@@ -1063,6 +1118,8 @@ pub(crate) async fn apply_runtime_config(
     config::validate_config(&merged)?;
     let users = users_by_name(parse_users(&merged.proxy_server.users));
     let rules = parse_rules(&merged.proxy_server.rules)?;
+    let compiled_new = CompiledRules::new(rules);
+    let desired_tunnels = tunnel_specs(&merged, &compiled_new);
     let dns = if merged.proxy_server.dns_domains.is_empty() {
         None
     } else {
@@ -1088,10 +1145,39 @@ pub(crate) async fn apply_runtime_config(
         let mut g = state.write().await;
         g.cfg = Arc::new(merged.clone());
         g.users = Arc::new(users);
-        g.rules = Arc::new(CompiledRules::new(rules));
+        g.rules = Arc::new(compiled_new);
         g.dns = dns;
         g.direct_policy = direct_policy;
-        g.events.clone()
+        let events = g.events.clone();
+
+        // 端口隧道热管理：端点未变的保留，删除的停掉，新增/变更的重新绑定。
+        let desired: std::collections::HashMap<String, TunnelSpec> =
+            desired_tunnels.into_iter().map(|s| (s.key.clone(), s)).collect();
+        let old_keys: Vec<String> = g.tunnels.keys().cloned().collect();
+        for k in old_keys {
+            let keep = match (desired.get(&k), g.tunnels.get(&k)) {
+                (Some(new_spec), Some(h)) => h.spec.same_endpoint(new_spec),
+                _ => false,
+            };
+            if !keep {
+                if let Some(h) = g.tunnels.remove(&k) {
+                    h.handle.abort();
+                    tracing::info!(tunnel = %k, "tcp tunnel stopped");
+                }
+            }
+        }
+        for (k, spec) in desired {
+            if g.tunnels.contains_key(&k) {
+                continue;
+            }
+            match spawn_tunnel(spec, Arc::clone(&events)) {
+                Ok(h) => {
+                    g.tunnels.insert(k, h);
+                }
+                Err(e) => tracing::warn!("tcp tunnel {k}: {e:#}"),
+            }
+        }
+        events
     };
     events.reconfigure(&merged.events);
     Ok(())

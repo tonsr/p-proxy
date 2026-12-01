@@ -159,13 +159,23 @@ function yamlInsert(text, path, type, v) {
 
 /* ================= 配置分区 schema ================= */
 /* 按“生效方式”划分：basic 全是启动期配置（改完必须重启），upstream 全是热生效 */
+/* 启动期字段：保存后必须重启才生效。其余（规则、隧道、接入控制）保存即热应用。 */
+const COLD = [
+  'proxy_server.bind_address', 'proxy_server.bind_port', 'proxy_server.no_tls_enable',
+  'proxy_server.tls_enable', 'proxy_server.tls_cert_file', 'proxy_server.tls_key_file',
+  'proxy_server.tls_bind_port', 'proxy_server.max_conn', 'proxy_server.upstream_timeout_ms',
+  'proxy_server.failover_switch_back_secs', 'proxy_server.node_name', 'proxy_server.metrics_enable',
+  'proxy_server.prometheus_enable', 'proxy_server.metrics_path', 'proxy_server.healthz_enable',
+  'proxy_server.healthz_path', 'proxy_server.log.'
+];
+
 const ZONES = [
   {
     id: 'basic',
     title: '基本信息',
-    badge: '需重启',
+    badge: '部分需重启',
     badgeClass: 'restart',
-    desc: '服务身份、监听、TLS、连接限额、可观测性与日志。这些是进程启动期读取的配置，保存只写磁盘，要重启进程才生效。',
+    desc: '服务身份、监听、TLS、连接限额、可观测性与日志是启动期配置，保存后需重启进程；接入与访问控制保存即生效。',
     fields: [
       { k: 'proxy_server.node_name', label: '节点名', type: 'str', desc: '会带进上游超时等错误信息，便于定位是哪份配置' },
       { k: 'proxy_server.bind_address', label: '监听地址', type: 'str', desc: '0.0.0.0 对外提供接入，127.0.0.1 只给本机' },
@@ -189,6 +199,27 @@ const ZONES = [
       { k: 'proxy_server.log.encoding', label: '格式', type: 'enum', opts: ['json', 'text'] },
       { k: 'proxy_server.log.rolling', label: '滚动', type: 'enum', opts: ['never', 'minutely', 'hourly', 'daily'] },
       { k: 'proxy_server.log.max_files', label: '保留份数', type: 'num' }
+    ],
+    subs: [
+      {
+        title: '接入与访问控制',
+        note: 'proxy_server',
+        fields: [
+          { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
+          { k: 'proxy_server.http_proxy_enable', label: 'HTTP 代理', type: 'bool' },
+          { k: 'proxy_server.https_proxy_enable', label: 'HTTPS CONNECT', type: 'bool' },
+          { k: 'proxy_server.socks5_proxy_enable', label: 'SOCKS5 代理', type: 'bool' },
+          { k: 'proxy_server.ws_proxy.enable', label: 'WS 接入端点', type: 'bool' },
+          { k: 'proxy_server.ws_proxy.path', label: 'WS 路径', type: 'str' },
+          { k: 'proxy_server.ws_proxy.rate_limit_per_minute', label: 'WS 限速', type: 'num', unit: '次/分', desc: '按客户端 IP，0 表示不限制' },
+          { k: 'proxy_server.web_ui.enable', label: '启用 Web UI', type: 'bool' },
+          { k: 'proxy_server.web_ui.path', label: 'UI 路径', type: 'str', desc: '改完当前地址立即失效，用新路径重新打开' },
+          { k: 'proxy_server.web_ui.assets_dir', label: '外置资源目录', type: 'str', desc: '留空则用编译期内嵌版本' },
+          { k: 'proxy_server.allow_anonymous', label: '允许匿名', type: 'bool', desc: '仅在可信内网开启' },
+          { k: 'proxy_server.allow_direct_access', label: '允许直连兜底', type: 'bool', desc: '未命中规则时是否放行直连' },
+          { k: 'proxy_server.direct_access_mode', label: '直连模式', type: 'enum', opts: ['white', 'black'], desc: '白名单放行所列目标，黑名单拦截所列目标' }
+        ]
+      }
     ]
   },
   {
@@ -196,22 +227,9 @@ const ZONES = [
     title: '上游规则',
     badge: '立即生效',
     badgeClass: 'live',
-    desc: '规则表、入口协议、Web UI、访问控制与直连策略。保存后直接热替换运行中的配置，不需要重启。',
-    fields: [
-      { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
-      { k: 'proxy_server.http_proxy_enable', label: 'HTTP 代理', type: 'bool' },
-      { k: 'proxy_server.https_proxy_enable', label: 'HTTPS CONNECT', type: 'bool' },
-      { k: 'proxy_server.socks5_proxy_enable', label: 'SOCKS5 代理', type: 'bool' },
-      { k: 'proxy_server.ws_proxy.enable', label: 'WS 接入端点', type: 'bool' },
-      { k: 'proxy_server.ws_proxy.path', label: 'WS 路径', type: 'str' },
-      { k: 'proxy_server.ws_proxy.rate_limit_per_minute', label: 'WS 限速', type: 'num', unit: '次/分', desc: '按客户端 IP，0 表示不限制' },
-      { k: 'proxy_server.web_ui.enable', label: '启用 Web UI', type: 'bool' },
-      { k: 'proxy_server.web_ui.path', label: 'UI 路径', type: 'str', desc: '改完当前地址立即失效，用新路径重新打开' },
-      { k: 'proxy_server.web_ui.assets_dir', label: '外置资源目录', type: 'str', desc: '留空则用编译期内嵌版本' },
-      { k: 'proxy_server.allow_anonymous', label: '允许匿名', type: 'bool', desc: '仅在可信内网开启' },
-      { k: 'proxy_server.allow_direct_access', label: '允许直连兜底', type: 'bool', desc: '未命中规则时是否放行直连' },
-      { k: 'proxy_server.direct_access_mode', label: '直连模式', type: 'enum', opts: ['white', 'black'], desc: '白名单放行所列目标，黑名单拦截所列目标' }
-    ]
+    desc: '规则表与端口隧道。保存后热替换运行中的规则，端口隧道按需增删监听，不用重启。',
+    fields: [],
+    tables: true
   }
 ];
 
@@ -599,154 +617,329 @@ function initConfig() {
     st.start = re.start; st.end = re.end; st.indent = re.indent; st.inline = re.inline;
   }
 
-  function twEditor(ri, it) {
-    const tws = it.tunnels || [];
-    let h = '<div class="twblock"><div class="tw-head">' +
-      '<span>端口隧道<em>本地监听一个端口，经上游转发到远端服务</em></span>' +
-      '<button type="button" class="btn-mini" data-act="tw-add" data-ri="' + ri + '">+ 新增隧道</button></div>';
-    if (!tws.length) {
-      h += '<div class="tw-empty">未配置隧道。新增后在本机 bind_address 上监听，访问该端口就等于直连远端 target。</div>';
-    }
-    tws.forEach(function (t, ti) {
-      const legacy = t.type !== 'tcp';
-      h += '<div class="tw"><div class="tw-hd">' +
-        '<span class="tw-n">隧道 #' + (ti + 1) + '</span>' +
-        '<span class="tw-tag tcp">TCP · 本地端口</span>' +
-        (legacy ? '<span class="tw-legacy">旧 WebSSH 条目 · 保存后按 TCP 处理，请补本地监听地址</span>' : '') +
-        '<button type="button" class="btn-mini danger" data-act="tw-del" data-ri="' + ri + '" data-ti="' + ti + '">删除</button></div>' +
-        '<div class="tw-grid">' +
-        twField(ri, ti, 'tunnel_name', '隧道标识', t.tunnel_name, '规则内唯一，如 home-db') +
-        twField(ri, ti, 'name', '显示名', t.name, '列表里展示的名字') +
-        twField(ri, ti, 'target', '远端地址', t.target, 'host:port，如 10.0.0.6:5432') +
-        twField(ri, ti, 'bind_address', '本地监听地址（必填）', t.bind_address, '127.0.0.1:15432 只给本机，0.0.0.0 对局域网开放') +
-        '</div></div>';
+  /* ---- 规则表 / 端口隧道：表格 + 弹窗编辑 ---- */
+
+  function isWs(t) { return /^wss?:\/\//i.test(String(t || '').trim()); }
+
+  function upstreamKind(t) {
+    const v = String(t || '').trim().toLowerCase();
+    if (/^wss:\/\//.test(v)) return { cls: 'ws', label: 'WSS' };
+    if (/^ws:\/\//.test(v)) return { cls: 'ws', label: 'WS' };
+    if (/^https?:\/\//.test(v)) return { cls: 'http', label: 'HTTP' };
+    if (/^socks5/i.test(v)) return { cls: 'socks', label: 'SOCKS5' };
+    if (!v || v === 'direct') return { cls: 'direct', label: '直连' };
+    const m = /^([a-z0-9]+)/.exec(v);
+    return { cls: 'other', label: m ? m[1].toUpperCase() : '其他' };
+  }
+
+  function shorten(s, n) {
+    s = String(s || '');
+    return s.length > n ? s.slice(0, n - 1) + '…' : s;
+  }
+
+  function splitDomains(s) {
+    return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+
+  /* 把 extra 拆成 headers / wss-ech 两个块，其余行按原序保留 */
+  function splitExtra(extra) {
+    const other = [], headers = [], ech = [];
+    let cur = other;
+    (extra || []).forEach(function (ln) {
+      const t = ln.trim();
+      const ind = ln.length - ln.replace(/^\s+/, '').length;
+      // 只有 "键: ..." 形式的顶层键才算块边界；"- 'Host: x'" 这类序列项即便缩进为 0 也随当前块走
+      if (t && t.charAt(0) !== '#' && ind === 0 && /^[A-Za-z_][A-Za-z0-9_.-]*:/.test(t)) {
+        if (/^headers:/.test(t)) cur = headers;
+        else if (/^wss-ech:/.test(t)) cur = ech;
+        else cur = other;
+      }
+      cur.push(ln);
     });
-    if (tws.length) {
-      h += '<div class="tw-note">监听端口在进程启动时绑定，保存配置后要重启进程才真正开始监听。</div>';
-    }
-    return h + '</div>';
+    return { other: other, headers: headers, ech: ech };
   }
 
-  function twField(ri, ti, f, label, val, ph) {
-    return '<label class="tw-f"><span>' + esc(label) + '</span>' +
-      '<input class="mono" data-tw="' + f + '" data-ri="' + ri + '" data-ti="' + ti + '" value="' + esc(val || '') +
-      '" placeholder="' + esc(ph || '') + '"></label>';
+  function blockLines(text) {
+    const out = String(text || '').replace(/\r/g, '').split('\n');
+    while (out.length && !out[0].trim()) out.shift();
+    while (out.length && !out[out.length - 1].trim()) out.pop();
+    return out;
   }
 
-  function rulesEditor() {
-    const st = rulesState, items = st.items || [];
-    let h = '<div class="rblock"><div class="rb-head"><span>规则表 · <b>' + items.length +
-      '</b> 条</span><button type="button" class="btn-mini" data-act="rule-add">+ 新增规则</button></div>';
+  function rulesTable() {
+    const items = rulesState.items || [];
+    let h = '<div class="tblwrap"><div class="tbl-head"><span>共 <b>' + items.length +
+      '</b> 条规则</span><button type="button" class="btn-mini" data-act="rule-new">+ 新增规则</button></div>';
     if (!items.length) {
-      h += '<div class="rb-empty">暂无规则。命中的域名/网段走上游隧道，未命中按直连策略处理。</div>';
+      return h + '<div class="tbl-empty">暂无规则。未命中的请求按直连策略处理。</div></div>';
     }
+    h += '<table class="tbl"><thead><tr><th>规则名</th><th>上游地址</th><th>匹配域</th>' +
+      '<th class="num">隧道</th><th class="c-act"></th></tr></thead><tbody>';
     items.forEach(function (it, i) {
-      const dm = String(it.domains || '').split(',')
-        .map(function (x) { return x.trim(); }).filter(Boolean);
-      h += '<div class="rule">' +
-        '<div class="rule-hd"><span class="rule-idx">#' + (i + 1) + '</span>' +
-        '<input class="rule-name mono" data-ri="' + i + '" data-f="name" value="' + esc(it.name) +
-        '" placeholder="规则名，如 outer">' +
-        '<span class="rule-n">' + dm.length + ' 项</span>' +
-        '<button type="button" class="btn-mini danger" data-act="rule-del" data-ri="' + i + '">删除</button></div>' +
-        '<label class="rf"><span>上游地址 target</span>' +
-        '<input class="mono" data-ri="' + i + '" data-f="target" value="' + esc(it.target) +
-        '" placeholder="wss://host/ws?token=...&amp;proxy={domain}"></label>' +
-        '<label class="rf"><span>隧道域名 / 网段<em>一行一个，支持 *.example.com、CIDR、单 IP</em></span>' +
-        '<textarea class="mono" rows="4" data-ri="' + i + '" data-f="domains" placeholder="*.github.com&#10;10.0.0.0/8">' +
-        esc(dm.join('\n')) + '</textarea></label>' +
-        twEditor(i, it) +
-        '<details class="rule-more"><summary>更多字段 · headers / wss-ech</summary>' +
-        '<textarea class="mono" rows="6" data-ri="' + i + '" data-f="extra">' +
-        esc((it.extra || []).join('\n')) + '</textarea></details>' +
-        '</div>';
+      const dm = splitDomains(it.domains);
+      const kd = upstreamKind(it.target);
+      const ntw = (it.tunnels || []).length;
+      h += '<tr>' +
+        '<td class="c-name">' + esc(it.name || '（未命名）') + '</td>' +
+        '<td class="c-target"><span class="kbadge ' + kd.cls + '">' + kd.label + '</span>' +
+          '<span class="mono" title="' + esc(it.target || '') + '">' + esc(shorten(it.target, 40)) + '</span></td>' +
+        '<td class="c-dom">' + (dm.length
+          ? esc(dm[0]) + (dm.length > 1 ? '<em> +' + (dm.length - 1) + '</em>' : '')
+          : '<span class="dim">—</span>') + '</td>' +
+        '<td class="num">' + (ntw ? ntw : '<span class="dim">—</span>') + '</td>' +
+        '<td class="c-act">' +
+          '<button type="button" class="btn-mini" data-act="rule-edit" data-ri="' + i + '">编辑</button>' +
+          '<button type="button" class="btn-mini danger" data-act="rule-del" data-ri="' + i + '">删除</button>' +
+        '</td></tr>';
     });
-    return h + '</div>';
+    return h + '</tbody></table></div>';
   }
 
-  function onRuleInput(e) {
-    const t = e.target;
-    if (!t || !t.dataset) return;
-    if (t.dataset.tw != null) {
-      const ri = Number(t.dataset.ri), ti = Number(t.dataset.ti);
-      const it = rulesState.items[ri];
-      if (!it || !it.tunnels || !it.tunnels[ti]) return;
-      const tw = it.tunnels[ti];
-      tw[t.dataset.tw] = t.value;
-      it.dirty = true;
-      syncRules();
-      return;
+  function tunnelsTable() {
+    const rows = [];
+    (rulesState.items || []).forEach(function (it, ri) {
+      (it.tunnels || []).forEach(function (t, ti) { rows.push({ it: it, ri: ri, ti: ti, t: t }); });
+    });
+    let h = '<div class="tblwrap"><div class="tbl-head"><span>共 <b>' + rows.length +
+      '</b> 条隧道</span><button type="button" class="btn-mini" data-act="tw-new">+ 新增隧道</button></div>';
+    if (!rows.length) {
+      return h + '<div class="tbl-empty">暂无隧道。新增后在本机 bind_address 上监听，访问该端口即经所属规则的上游转发到远端 target。</div></div>';
     }
-    if (t.dataset.f == null || t.dataset.ri == null) return;
-    const it = rulesState.items[Number(t.dataset.ri)];
-    if (!it) return;
-    const f = t.dataset.f;
-    if (f === 'domains') {
-      it.domains = t.value.split('\n').map(function (x) { return x.trim(); })
-        .filter(Boolean).join(',');
-    } else if (f === 'extra') {
-      it.extra = t.value.split('\n');
+    h += '<table class="tbl"><thead><tr><th>隧道标识</th><th>所属规则</th><th>本地监听</th>' +
+      '<th>远端目标</th><th class="c-act"></th></tr></thead><tbody>';
+    rows.forEach(function (r) {
+      const legacy = r.t.type && r.t.type !== 'tcp';
+      h += '<tr>' +
+        '<td class="c-name">' + esc(r.t.tunnel_name || '（未命名）') +
+          (legacy ? ' <span class="tw-legacy">旧 WebSSH</span>' : '') +
+          (r.t.name && r.t.name !== r.t.tunnel_name ? ' <em class="dim">' + esc(r.t.name) + '</em>' : '') + '</td>' +
+        '<td>' + esc(r.it.name || '—') + '</td>' +
+        '<td class="mono">' + (r.t.bind_address ? esc(r.t.bind_address) : '<span class="warn-t">未填</span>') + '</td>' +
+        '<td class="mono">' + esc(r.t.target || '—') + '</td>' +
+        '<td class="c-act">' +
+          '<button type="button" class="btn-mini" data-act="tw-edit" data-ri="' + r.ri + '" data-ti="' + r.ti + '">编辑</button>' +
+          '<button type="button" class="btn-mini danger" data-act="tw-del" data-ri="' + r.ri + '" data-ti="' + r.ti + '">删除</button>' +
+        '</td></tr>';
+    });
+    return h + '</tbody></table></div>';
+  }
+
+  /* ---- 弹窗 ---- */
+  let modalCtx = null;
+
+  function ensureModal() {
+    let m = document.getElementById('pxyModal');
+    if (m) return m;
+    m = document.createElement('div');
+    m.id = 'pxyModal';
+    m.className = 'modal-mask';
+    m.hidden = true;
+    m.innerHTML =
+      '<div class="modal" role="dialog" aria-modal="true">' +
+        '<div class="m-head"><h3 id="mTitle"></h3>' +
+          '<button type="button" class="m-x" data-mact="close" aria-label="关闭">×</button></div>' +
+        '<div class="m-body" id="mBody"></div>' +
+        '<div class="m-foot"><span class="m-msg" id="mMsg"></span>' +
+          '<button type="button" class="btn-ghost" data-mact="close">取消</button>' +
+          '<button type="button" class="btn-zone" data-mact="ok">确定</button></div>' +
+      '</div>';
+    document.body.appendChild(m);
+    m.addEventListener('click', onModalClick);
+    m.addEventListener('input', onModalInput);
+    return m;
+  }
+
+  function mErr(t) {
+    const e = document.getElementById('mMsg');
+    if (e) { e.textContent = t; e.className = 'm-msg err'; }
+  }
+
+  function onModalInput(e) {
+    const t = e.target;
+    if (t && t.id === 'mTarget') {
+      const ws = document.getElementById('mWs');
+      if (ws) ws.hidden = !isWs(t.value);
+    }
+  }
+
+  function closeModal() {
+    const m = document.getElementById('pxyModal');
+    if (m) m.hidden = true;
+    modalCtx = null;
+  }
+
+  function onModalClick(e) {
+    const b = e.target && e.target.closest ? e.target.closest('[data-mact]') : null;
+    if (b) {
+      if (b.dataset.mact === 'close') { closeModal(); return; }
+      if (b.dataset.mact === 'ok') {
+        if (!modalCtx) return;
+        if (modalCtx.type === 'rule') commitRule(); else commitTunnel();
+        return;
+      }
+    }
+    if (e.target && e.target.id === 'pxyModal') closeModal();
+  }
+
+  function openRuleModal(ri) {
+    ensureModal();
+    const isNew = ri < 0;
+    const src = isNew ? null : rulesState.items[ri];
+    const it = src || {
+      ind: rulesState.items.length ? rulesState.items[0].ind : rulesState.indent,
+      name: '', target: '', domains: '', extra: [], raw: [], dirty: true, tunnels: []
+    };
+    const parts = splitExtra(it.extra);
+    const dm = splitDomains(it.domains);
+    modalCtx = { type: 'rule', ri: ri, it: it, parts: parts, isNew: isNew };
+    document.getElementById('mTitle').textContent = isNew ? '新增规则' : '编辑规则';
+    document.getElementById('mMsg').textContent = '';
+    document.getElementById('mBody').innerHTML =
+      '<label class="mf"><span>规则名</span><input id="mName" class="mono" value="' + esc(it.name || '') + '" placeholder="如 outer"></label>' +
+      '<label class="mf"><span>上游地址 target<em>HTTP / SOCKS5 / WS / WSS / direct</em></span>' +
+        '<input id="mTarget" class="mono" value="' + esc(it.target || '') + '" placeholder="wss://host/ws?token=xxx&proxy={domain}"></label>' +
+      '<label class="mf"><span>匹配域 / 网段<em>一行一个，支持 *.example.com、CIDR、单 IP</em></span>' +
+        '<textarea id="mDomains" class="mono" rows="8" placeholder="*.github.com&#10;10.0.0.0/8">' + esc(dm.join('\n')) + '</textarea></label>' +
+      '<div id="mWs"' + (isWs(it.target) ? '' : ' hidden') + '>' +
+        '<label class="mf"><span>请求头 headers<em>YAML 片段，缩进相对规则</em></span>' +
+          '<textarea id="mHeaders" class="mono" rows="6" placeholder="headers:&#10;  - Host: example.com&#10;  - Upgrade: websocket">' + esc(parts.headers.join('\n')) + '</textarea></label>' +
+        '<label class="mf"><span>ECH<em>wss-ech，留空即不启用</em></span>' +
+          '<textarea id="mEch" class="mono" rows="3" placeholder="wss-ech:&#10;  enable: true">' + esc(parts.ech.join('\n')) + '</textarea></label>' +
+      '</div>';
+    document.getElementById('pxyModal').hidden = false;
+    setTimeout(function () { const n = document.getElementById('mName'); if (n) n.focus(); }, 40);
+  }
+
+  function commitRule() {
+    const it = modalCtx.it, parts = modalCtx.parts;
+    const name = (document.getElementById('mName').value || '').trim();
+    const target = (document.getElementById('mTarget').value || '').trim();
+    const doms = String(document.getElementById('mDomains').value || '')
+      .split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!name) return mErr('规则名不能为空');
+    if (!target) return mErr('上游地址不能为空');
+    const dup = (rulesState.items || []).some(function (x) {
+      return x !== it && String(x.name || '').trim() === name;
+    });
+    if (dup) return mErr('规则名重复：' + name);
+    it.name = name;
+    it.target = target;
+    it.domains = doms.join(',');
+    if (isWs(target)) {
+      it.extra = parts.other.concat(
+        blockLines(document.getElementById('mHeaders').value),
+        blockLines(document.getElementById('mEch').value)
+      );
     } else {
-      it[f] = t.value;
+      it.extra = parts.other.concat(parts.headers, parts.ech);
     }
     it.dirty = true;
+    if (modalCtx.isNew) rulesState.items.push(it);
+    closeModal();
     syncRules();
-    if (f === 'domains' && t.closest) {
-      const card = t.closest('.rule');
-      const n = card ? card.querySelector('.rule-n') : null;
-      if (n) n.textContent = it.domains.split(',').filter(Boolean).length + ' 项';
+    renderForm();
+  }
+
+  function openTunnelModal(ri, ti) {
+    const items = rulesState.items || [];
+    if (!items.length) {
+      setMsg('请先新增一条规则，隧道必须挂在规则下', false);
+      return;
     }
+    ensureModal();
+    const isNew = ri < 0;
+    const ruleIdx = isNew ? 0 : ri;
+    const t = isNew
+      ? { tunnel_name: '', name: '', target: '', bind_address: '', type: 'tcp' }
+      : items[ruleIdx].tunnels[ti];
+    modalCtx = { type: 'tw', ri: ruleIdx, ti: ti, isNew: isNew };
+    document.getElementById('mTitle').textContent = isNew ? '新增端口隧道' : '编辑端口隧道';
+    document.getElementById('mMsg').textContent = '';
+    let opts = '';
+    items.forEach(function (x, i) {
+      opts += '<option value="' + i + '"' + (i === ruleIdx ? ' selected' : '') + '>' +
+        esc(x.name || ('规则 #' + (i + 1))) + '</option>';
+    });
+    document.getElementById('mBody').innerHTML =
+      '<label class="mf"><span>所属规则</span><select id="mRule"' + (isNew ? '' : ' disabled') + '>' + opts + '</select></label>' +
+      '<label class="mf"><span>隧道标识 tunnel_name<em>规则内唯一</em></span>' +
+        '<input id="mTwName" class="mono" value="' + esc(t.tunnel_name || '') + '" placeholder="home-db"></label>' +
+      '<label class="mf"><span>显示名</span>' +
+        '<input id="mTwLabel" class="mono" value="' + esc(t.name || '') + '" placeholder="列表里展示的名字"></label>' +
+      '<label class="mf"><span>本地监听地址 bind_address<em>必填，如 127.0.0.1:15432</em></span>' +
+        '<input id="mTwBind" class="mono" value="' + esc(t.bind_address || '') + '" placeholder="127.0.0.1:15432"></label>' +
+      '<label class="mf"><span>远端目标 target<em>host:port，经所属规则的上游转发</em></span>' +
+        '<input id="mTwTarget" class="mono" value="' + esc(t.target || '') + '" placeholder="10.0.0.6:5432"></label>' +
+      '<p class="m-tip">绑定 0.0.0.0 会把端口暴露给局域网，等于绕过代理鉴权，只在确有需要时用。</p>';
+    document.getElementById('pxyModal').hidden = false;
+    setTimeout(function () { const n = document.getElementById('mTwName'); if (n) n.focus(); }, 40);
+  }
+
+  function commitTunnel() {
+    const items = rulesState.items || [];
+    const isNew = modalCtx.isNew;
+    const ri = isNew ? Number(document.getElementById('mRule').value || 0) : modalCtx.ri;
+    const rule = items[ri];
+    if (!rule) return mErr('所属规则不存在');
+    const tn = (document.getElementById('mTwName').value || '').trim();
+    const lb = (document.getElementById('mTwLabel').value || '').trim();
+    const ba = (document.getElementById('mTwBind').value || '').trim();
+    const tg = (document.getElementById('mTwTarget').value || '').trim();
+    if (!tn) return mErr('隧道标识不能为空');
+    if (!ba) return mErr('本地监听地址必填');
+    if (!/^[^\s:]+:\d+$/.test(ba)) return mErr('本地监听地址需形如 127.0.0.1:15432');
+    if (!tg) return mErr('远端目标不能为空');
+    rule.tunnels = rule.tunnels || [];
+    const dup = rule.tunnels.some(function (x, i) {
+      return (isNew || i !== modalCtx.ti) && String(x.tunnel_name || '').trim() === tn;
+    });
+    if (dup) return mErr('该规则下隧道标识重复：' + tn);
+    if (isNew) {
+      rule.tunnels.push({ tunnel_name: tn, name: lb || tn, target: tg, bind_address: ba, type: 'tcp' });
+    } else {
+      const obj = rule.tunnels[modalCtx.ti];
+      obj.tunnel_name = tn;
+      obj.name = lb || tn;
+      obj.target = tg;
+      obj.bind_address = ba;
+      obj.type = 'tcp';
+    }
+    rule.dirty = true;
+    closeModal();
+    syncRules();
+    renderForm();
   }
 
   function onRuleClick(e) {
     const b = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
     if (!b) return;
     const act = b.dataset.act;
-    if (act === 'tw-add' || act === 'tw-del') {
+    if (act === 'rule-new') { e.preventDefault(); openRuleModal(-1); return; }
+    if (act === 'rule-edit') { e.preventDefault(); openRuleModal(Number(b.dataset.ri)); return; }
+    if (act === 'rule-del') {
       e.preventDefault();
-      const ri = Number(b.dataset.ri);
-      const it = rulesState.items[ri];
-      if (!it) return;
-      if (act === 'tw-add') {
-        it.tunnels = it.tunnels || [];
-        const t0 = twEmpty();
-        t0.tunnel_name = 'tunnel-' + (it.tunnels.length + 1);
-        t0.name = 'tunnel-' + (it.tunnels.length + 1);
-        it.tunnels.push(t0);
-        it.dirty = true;
-        syncRules();
-        renderForm();
-        const sel = formBody.querySelectorAll('.tw');
-        const last = sel[sel.length - 1];
-        if (last) { const inp = last.querySelector('input[data-tw="tunnel_name"]'); if (inp) inp.focus(); }
-      } else {
-        const ti = Number(b.dataset.ti);
-        const nm = (it.tunnels && it.tunnels[ti]) ? (it.tunnels[ti].name || it.tunnels[ti].tunnel_name) : '';
-        if (!confirm('删除隧道「' + (nm || '#' + (ti + 1)) + '」？')) return;
-        it.tunnels.splice(ti, 1);
-        it.dirty = true;
-        syncRules();
-        renderForm();
-      }
-      return;
-    }
-    if (act !== 'rule-add' && act !== 'rule-del') return;
-    e.preventDefault();
-    if (act === 'rule-add') {
-      const ind = rulesState.items.length ? rulesState.items[0].ind : rulesState.indent;
-      rulesState.items.push({ ind: ind, name: '', target: '', domains: '', extra: [], raw: [], dirty: true });
-      syncRules();
-      renderForm();
-      const cards = formBody.querySelectorAll('.rule');
-      const last = cards[cards.length - 1];
-      if (last) { const inp = last.querySelector('.rule-name'); if (inp) inp.focus(); }
-    } else {
       const i = Number(b.dataset.ri);
       const name = (rulesState.items[i] || {}).name || '#' + (i + 1);
-      if (!confirm('删除规则「' + name + '」？')) return;
+      if (!confirm('删除规则「' + name + '」？其下隧道会一并移除。')) return;
       rulesState.items.splice(i, 1);
       syncRules();
       renderForm();
+      return;
+    }
+    if (act === 'tw-new') { e.preventDefault(); openTunnelModal(-1, -1); return; }
+    if (act === 'tw-edit') { e.preventDefault(); openTunnelModal(Number(b.dataset.ri), Number(b.dataset.ti)); return; }
+    if (act === 'tw-del') {
+      e.preventDefault();
+      const ri = Number(b.dataset.ri), ti = Number(b.dataset.ti);
+      const it = rulesState.items[ri];
+      if (!it || !it.tunnels || !it.tunnels[ti]) return;
+      const nm = it.tunnels[ti].tunnel_name || it.tunnels[ti].name || ('#' + (ti + 1));
+      if (!confirm('删除隧道「' + nm + '」？')) return;
+      it.tunnels.splice(ti, 1);
+      it.dirty = true;
+      syncRules();
+      renderForm();
+      return;
     }
   }
 
@@ -761,13 +954,21 @@ function initConfig() {
       html += '<section class="zone"><div class="zone-head"><h3>' + esc(z.title) +
         '</h3><span class="zone-badge ' + z.badgeClass + '">' + esc(z.badge) + '</span></div>' +
         '<p class="zone-desc">' + esc(z.desc) + '</p>';
-      if (z.id === 'upstream') {
-        html += '<h4 class="subhead">规则表<em>config.rules</em></h4>' + rulesEditor() +
-          '<h4 class="subhead">接入与访问控制<em>proxy_server</em></h4>';
+      if (z.tables) {
+        html += '<h4 class="subhead">规则表<em>config.rules</em></h4>' + rulesTable();
+        html += '<h4 class="subhead">端口隧道<em>rules[].tunnels</em></h4>' + tunnelsTable();
       }
-      html += '<div class="fgrid">';
-      z.fields.forEach(function (f) { html += fieldInput(f, null, map); });
-      html += '</div>';
+      if (z.fields && z.fields.length) {
+        html += '<div class="fgrid">';
+        z.fields.forEach(function (f) { html += fieldInput(f, null, map); });
+        html += '</div>';
+      }
+      (z.subs || []).forEach(function (sb) {
+        html += '<h4 class="subhead">' + esc(sb.title) + '<em>' + esc(sb.note || '') + '</em></h4>' +
+          '<div class="fgrid">';
+        sb.fields.forEach(function (f) { html += fieldInput(f, null, map); });
+        html += '</div>';
+      });
       html += '<div class="zone-foot"><span class="zone-msg" id="zmsg_' + z.id + '"></span>' +
         '<button class="btn-zone" data-zone="' + z.id + '">保存' + esc(z.title) + '</button></div></section>';
     });
@@ -804,7 +1005,6 @@ function initConfig() {
     return true;
   }
 
-  formBody.addEventListener('input', onRuleInput);
   formBody.addEventListener('click', onRuleClick);
 
   formBody.addEventListener('click', function (e) {
@@ -861,11 +1061,8 @@ function initConfig() {
       });
       if (d.ok) {
         let text, cls;
-        if (id === 'basic') {
-          text = '已保存，需重启进程后生效';
-          cls = 'warn';
-        } else if (d.restart_required) {
-          text = '已保存，但本次改动含启动期字段，需重启才生效';
+        if (d.restart_required) {
+          text = '已保存，含启动期字段，需重启进程后生效';
           cls = 'warn';
         } else {
           text = '已保存，已立即生效';

@@ -4,23 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>统计 · p-proxy</title>
-<link rel="stylesheet" href="/ui/app.css">
+<script>
+(function () {
+  var p = location.pathname.replace(/\/+$/, '');
+  var root = p.replace(/\/(config|stats|logs|rules|users|dns)$/, '');
+  window.PXY_UI_ROOT = root;
+  var b = document.createElement('base');
+  b.href = (root || '') + '/';
+  document.head.appendChild(b);
+})();
+</script>
+<link rel="stylesheet" href="app.css">
 </head>
 <body data-page="stats">
 <aside class="sidebar">
   <div class="brand">p-<span>proxy</span></div>
   <nav>
-    <a href="/ui">概览</a>
-    <a href="/ui/config">配置</a>
-    <a href="/ui/stats" class="active">统计</a>
-    <a href="/ui/logs">日志</a>
+    <a href="." data-nav="home">概览</a>
+    <a href="config" data-nav="config">配置</a>
+    <a href="stats" data-nav="stats" class="active">统计</a>
+    <a href="logs" data-nav="logs">日志</a>
   </nav>
   <div class="sidefoot">
-    <a href="/ui/rules">规则管理</a>
-    <a href="/ui/users">用户管理</a>
-    <a href="/ui/dns">域名解析</a>
-    <a href="/healthz" target="_blank">健康检查</a>
-    <a href="/metrics" target="_blank">原始指标</a>
+    <a href="rules" data-nav="rules">规则管理</a>
+    <a href="users" data-nav="users">用户管理</a>
+    <a href="dns" data-nav="dns">域名解析</a>
+    <a href="/healthz" data-ep="healthz" target="_blank">健康检查</a>
+    <a href="/metrics" data-ep="metrics" target="_blank">原始指标</a>
   </div>
 </aside>
 <main class="main">
@@ -44,6 +54,6 @@
     </table>
   </section>
 </main>
-<script src="/ui/app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

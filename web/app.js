@@ -1,7 +1,14 @@
 'use strict';
 
-async function api(path, opts) {
-  const r = await fetch(path, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts || {}));
+/* UI 根路径：从当前地址推导，不写死 web_ui.path */
+const UI_ROOT = (function () {
+  if (typeof window !== 'undefined' && window.PXY_UI_ROOT != null) return window.PXY_UI_ROOT;
+  var p = location.pathname.replace(/\/+$/, '');
+  return p.replace(/\/(config|stats|logs|rules|users|dns)$/, '');
+})();
+
+async function api(sub, opts) {
+  const r = await fetch(UI_ROOT + '/' + sub, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts || {}));
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return await r.json();
 }
@@ -269,7 +276,7 @@ function initOverview() {
   async function tick() {
     if (!alive) return;
     try {
-      const d = await api('/ui/api/overview');
+      const d = await api('api/overview');
       paint(d);
       prev = d;
     } catch (e) {
@@ -398,7 +405,7 @@ function initConfig() {
   async function load() {
     ta.value = '加载中…';
     try {
-      const d = await api('/ui/api/config');
+      const d = await api('api/config');
       yamlText = d.yaml || '';
       ta.value = yamlText;
       renderForm();
@@ -415,7 +422,7 @@ function initConfig() {
     btnSave.disabled = true;
     setMsg('校验中…', true);
     try {
-      const d = await api('/ui/api/config', {
+      const d = await api('api/config', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ yaml: yamlText })
@@ -471,7 +478,7 @@ function initStats() {
   async function load() {
     const el = (id) => document.getElementById(id);
     try {
-      const [s, o] = await Promise.all([api('/ui/api/stats'), api('/ui/api/overview')]);
+      const [s, o] = await Promise.all([api('api/stats'), api('api/overview')]);
       const rows = s.today || [];
       let total = 0;
       rows.forEach(function (r) { total += r.count || 0; });
@@ -514,7 +521,7 @@ function initLogs() {
     if (q) params.set('q', q);
     params.set('limit', limit);
     try {
-      const d = await api('/ui/api/logs?' + params.toString());
+      const d = await api('api/logs?' + params.toString());
       meta.textContent = '匹配 ' + d.matched + ' 行 / 共 ' + d.total + ' 行 · ' + (d.path || '');
       if (!d.lines || !d.lines.length) {
         box.innerHTML = '<div class="empty">' + (d.error ? esc(d.error) : '没有匹配的日志') + '</div>';
@@ -548,8 +555,33 @@ function initLogs() {
   load();
 }
 
+/* ---------------- 侧边栏 ---------------- */
+function applyNav() {
+  document.querySelectorAll('[data-nav]').forEach(function (a) {
+    var k = a.getAttribute('data-nav');
+    a.setAttribute('href', k === 'home' ? (UI_ROOT || '/') : UI_ROOT + '/' + k);
+  });
+}
+
+/* healthz / metrics 是独立端点，路径可配，从配置里读；读不到就用默认 */
+async function applyEndpoints() {
+  var ha = document.querySelector('[data-ep="healthz"]');
+  var ma = document.querySelector('[data-ep="metrics"]');
+  if (!ha && !ma) return;
+  try {
+    var d = await api('api/config');
+    var m = yamlScan(d.yaml || '');
+    var h = m['proxy_server.healthz_path'];
+    var t = m['proxy_server.metrics_path'];
+    if (ha && h && !h.parent && h.value) ha.setAttribute('href', h.value);
+    if (ma && t && !t.parent && t.value) ma.setAttribute('href', t.value);
+  } catch (e) { /* 非管理员或无权限时保留默认路径 */ }
+}
+
 /* ---------------- 分发 ---------------- */
 (function () {
+  applyNav();
+  applyEndpoints();
   const page = document.body.getAttribute('data-page');
   if (page === 'overview') initOverview();
   else if (page === 'config') initConfig();

@@ -188,16 +188,49 @@ fn text_resp(code: StatusCode, body: String) -> Response<BoxBody<Bytes, Infallib
 }
 
 /// 路径 → 固定资源名。只映射白名单内的名字，天然挡住 ../ 之类的穿越。
-fn static_route(path: &str) -> Option<(&'static str, &'static str)> {
-    Some(match path {
-        "/ui" | "/ui/overview" => ("index.html", "text/html; charset=utf-8"),
-        "/ui/config" => ("config.html", "text/html; charset=utf-8"),
-        "/ui/stats" => ("stats.html", "text/html; charset=utf-8"),
-        "/ui/logs" => ("logs.html", "text/html; charset=utf-8"),
-        "/ui/app.css" => ("app.css", "text/css; charset=utf-8"),
-        "/ui/app.js" => ("app.js", "application/javascript; charset=utf-8"),
-        _ => return None,
-    })
+fn static_route(path: &str) -> Option<(String, &'static str)> {
+    let rest = match path.strip_prefix("/ui/") {
+        Some(r) => r,
+        None => {
+            return match path {
+                "/ui" | "/ui/overview" => {
+                    Some(("index.html".to_string(), "text/html; charset=utf-8"))
+                }
+                _ => None,
+            }
+        }
+    };
+    if rest.is_empty() {
+        return Some(("index.html".to_string(), "text/html; charset=utf-8"));
+    }
+    // 只允许单层文件名：挡掉 ../ 与多级路径
+    if rest.contains('/') || rest.contains('\\') || rest.contains("..") {
+        return None;
+    }
+    let mime = match rest.rsplit_once('.') {
+        Some((_, ext)) => match ext {
+            "html" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" => "application/javascript; charset=utf-8",
+            "json" => "application/json; charset=utf-8",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "ico" => "image/x-icon",
+            "woff2" => "font/woff2",
+            "txt" => "text/plain; charset=utf-8",
+            _ => return None,
+        },
+        None => {
+            if !matches!(
+                rest,
+                "config" | "stats" | "logs" | "rules" | "users" | "dns" | "basic" | "tunnels" | "check"
+            ) {
+                return None;
+            }
+            return Some((format!("{rest}.html"), "text/html; charset=utf-8"));
+        }
+    };
+    Some((rest.to_string(), mime))
 }
 
 /// 读资源：外置目录优先（便于热改 UI 不重编译），缺失则回退内嵌。返回 (内容, 来源)。
@@ -453,9 +486,29 @@ pub async fn handle_ui(
         None => return Ok(resp_unauthorized()),
     };
 
+    // web_ui.path 可配（默认 /ui）。内部逻辑统一按 /ui 处理，
+    // 这里把真实前缀映射回 /ui，避免把前缀写死在各处路由判断里。
+    let ui_prefix = cfg
+        .proxy_server
+        .web_ui
+        .as_ref()
+        .map(|w| w.path.trim().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "/ui".to_string());
     let path: String = {
-        let p = req.uri().path().trim_end_matches('/');
-        if p.is_empty() { "/ui".to_string() } else { p.to_string() }
+        let raw = req.uri().path().trim_end_matches('/');
+        let raw = if raw.is_empty() { "/" } else { raw };
+        let hit = !ui_prefix.is_empty()
+            && ui_prefix != "/"
+            && raw.starts_with(&ui_prefix)
+            && (raw.len() == ui_prefix.len() || raw.as_bytes()[ui_prefix.len()] == b'/');
+        if hit {
+            let rest = &raw[ui_prefix.len()..];
+            if rest.is_empty() { "/ui".to_string() } else { format!("/ui{rest}") }
+        } else if raw == "/" {
+            "/ui".to_string()
+        } else {
+            raw.to_string()
+        }
     };
     let query = req.uri().query().map(|s| s.to_string());
 
@@ -492,7 +545,7 @@ pub async fn handle_ui(
     }
     if req.method() == Method::GET {
         if let Some((name, mime)) = static_route(&path) {
-            if let Some((body, source)) = read_asset(cfg, name) {
+            if let Some((body, source)) = read_asset(cfg, &name) {
                 return Ok(resp_static(mime, body, source));
             }
         }

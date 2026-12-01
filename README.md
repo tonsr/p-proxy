@@ -197,13 +197,11 @@ proxy_server:
     ech_config_file: null
     ech_doh_lookup: false
     ech_doh_cloudflare: false
-  websocket-tunnel:                   # 可选，规则绑定的隧道端点
+  tunnels:                   # 可选，规则绑定的隧道端点
     - tunnel_name: pg-tunnel
       name: 生产库
       target: 10.21.5.6:5432
-      type: tcp                       # tcp = 本地监听并转发
       bind_address: 127.0.0.1:15432
-      user: null
 ```
 
 ---
@@ -307,20 +305,18 @@ rules:
   - name: prod-db
     target: HTTP 10.20.0.20:8080
     domains: 10.21.5.6:5432
-    websocket-tunnel:
+    tunnels:
       - tunnel_name: pg-tunnel
         name: 生产库
-        type: tcp
         target: 10.21.5.6:5432
         bind_address: 127.0.0.1:15432      # 只给本机用，别写成 0.0.0.0
 
   - name: prod-git
     target: SOCKS5 10.20.0.10:1080
     domains: git.corp.internal:30022
-    websocket-tunnel:
+    tunnels:
       - tunnel_name: git-tunnel
         name: 代码提交
-        type: tcp
         target: git.corp.internal:30022
         bind_address: 127.0.0.1:30022
 ```

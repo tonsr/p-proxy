@@ -241,7 +241,7 @@ pub struct UserConfig {
 /// 端口隧道端点：在本机 bind_address 上监听，经上游转发到 target。
 /// tunnel_name 在每条 rule 内唯一。
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WebsocketTunnelEndpoint {
+pub struct TunnelEndpoint {
     pub tunnel_name: String,
     pub name: String,
     pub target: String,
@@ -278,8 +278,8 @@ pub struct RuleConfig {
     pub target: String,
     pub domains: Option<String>,
     pub headers: Option<Vec<HeaderConfig>>,
-    #[serde(default, rename = "websocket-tunnel")]
-    pub websocket_tunnel: Option<Vec<WebsocketTunnelEndpoint>>,
+    #[serde(default, rename = "tunnels", alias = "websocket-tunnel")]
+    pub tunnels: Option<Vec<TunnelEndpoint>>,
     #[serde(default, rename = "wss-ech")]
     pub wss_ech: Option<RuleWssEchYaml>,
 }

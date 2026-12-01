@@ -443,8 +443,8 @@ function initConfig() {
     return s;
   }
 
-  /* ---- websocket-tunnel：挂在规则下的端口隧道 ----
-   * ssh = 浏览器里的网页终端（WebSSH）；tcp = 在 bind_address 上监听本地端口，经上游转发到 target。
+  /* ---- tunnels：挂在规则下的端口隧道 ----
+   * 在本机 bind_address 上监听，经上游转发到 target。旧键名 websocket-tunnel 仍可读取，写出统一用 tunnels。
    */
   function twSet(tw, k, v) {
     v = unq(v);
@@ -465,7 +465,7 @@ function initConfig() {
     const ex = it.extra || [];
     let s = -1;
     for (let i = 0; i < ex.length; i++) {
-      if (/^websocket-tunnel:/.test(ex[i])) { s = i; break; }
+      if (/^(?:websocket-tunnel|tunnels):/.test(ex[i])) { s = i; break; }
     }
     it.tunnels = [];
     if (s < 0) return;
@@ -477,7 +477,7 @@ function initConfig() {
       if (/^\s/.test(ln)) continue;
       break;
     }
-    const head = /^websocket-tunnel:\s*(.*)$/.exec(ex[s]);
+    const head = /^(?:websocket-tunnel|tunnels):\s*(.*)$/.exec(ex[s]);
     it.extra = ex.slice(0, s).concat(ex.slice(e));
     if (head && /^(null|~|\[\])$/.test(head[1].trim())) return;
     let tw = null;
@@ -500,8 +500,8 @@ function initConfig() {
   }
 
   function twToLines(tws) {
-    if (!tws || !tws.length) return ['websocket-tunnel: null'];
-    const out = ['websocket-tunnel:'];
+    if (!tws || !tws.length) return ['tunnels: null'];
+    const out = ['tunnels:'];
     tws.forEach(function (t) {
       out.push('- tunnel_name: ' + yamlScalar(t.tunnel_name));
       out.push('  name: ' + yamlScalar(t.name));

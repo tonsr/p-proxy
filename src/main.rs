@@ -140,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
 
     // TCP tunnel listeners (type=tcp): bind bind_address, forward to target via rule. Spawn before moving rules into state.
     for rule_cfg in &cfg.proxy_server.rules {
-        let Some(ref endpoints) = rule_cfg.websocket_tunnel else { continue };
+        let Some(ref endpoints) = rule_cfg.tunnels else { continue };
         for ep in endpoints {
             let Some(ref bind_addr_str) = ep.bind_address else {
                 tracing::warn!("tcp tunnel {} missing bind_address", ep.tunnel_name);

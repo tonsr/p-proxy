@@ -89,7 +89,7 @@ proxy_server:
       target: SOCKS5 10.20.0.10:1080
       domains: 10.20.0.0/24, *.corp.internal
       headers: null
-      websocket-tunnel: null
+      tunnels: null
 
     # 生产网：同一台机器按端口分流 + 绑定的数据库隧道
     # target 支持逗号分隔多上游，按顺序降级；切成备选后会粘住，failover_switch_back_secs 后回试首选
@@ -98,19 +98,15 @@ proxy_server:
       target: HTTP 10.20.0.20:8080, SOCKS5 10.20.0.20:1080
       domains: 10.21.0.0/24, 10.22.5.6:8443
       headers: null
-      websocket-tunnel:
+      tunnels:
         - tunnel_name: pg-tunnel
           name: 生产库
           target: 10.21.5.6:5432
-          type: tcp
           bind_address: 127.0.0.1:15432   # 切勿写 0.0.0.0：那是绕过鉴权暴露内网端口
-          user: null
         - tunnel_name: git-tunnel
           name: 代码提交
           target: git.corp.internal:30022
-          type: tcp
           bind_address: 127.0.0.1:30022
-          user: null
 
     # 远端机房：经自建 wss 隧道节点接入。
     # 本机若要自连调试，把 target 换成本机 wss://127.0.0.1:51081/ws?token=...&proxy={domain}
@@ -127,4 +123,4 @@ proxy_server:
         ech_config_file: null
         ech_doh_lookup: false
         ech_doh_cloudflare: false
-      websocket-tunnel: null
+      tunnels: null

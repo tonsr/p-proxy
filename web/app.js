@@ -443,6 +443,77 @@ function initConfig() {
     return s;
   }
 
+  /* ---- websocket-tunnel：挂在规则下的端口隧道 ----
+   * ssh = 浏览器里的网页终端（WebSSH）；tcp = 在 bind_address 上监听本地端口，经上游转发到 target。
+   */
+  function twSet(tw, k, v) {
+    v = unq(v);
+    if (k === 'tunnel_name') tw.tunnel_name = v;
+    else if (k === 'name') tw.name = v;
+    else if (k === 'target') tw.target = v;
+    else if (k === 'type') tw.type = (v === 'tcp' ? 'tcp' : 'ssh');
+    else if (k === 'bind_address') tw.bind_address = v;
+    else if (k === 'user') tw.user = v;
+    else if (k === 'auto_connect') tw.auto_connect = (v === 'true');
+  }
+
+  function twEmpty() {
+    return { tunnel_name: '', name: '', target: '', type: 'ssh', bind_address: '', user: '', auto_connect: false };
+  }
+
+  function twSplit(it) {
+    const ex = it.extra || [];
+    let s = -1;
+    for (let i = 0; i < ex.length; i++) {
+      if (/^websocket-tunnel:/.test(ex[i])) { s = i; break; }
+    }
+    it.tunnels = [];
+    if (s < 0) return;
+    let e = s + 1;
+    for (; e < ex.length; e++) {
+      const ln = ex[e];
+      if (!ln.trim()) continue;
+      if (/^-/.test(ln)) continue;
+      if (/^\s/.test(ln)) continue;
+      break;
+    }
+    const head = /^websocket-tunnel:\s*(.*)$/.exec(ex[s]);
+    it.extra = ex.slice(0, s).concat(ex.slice(e));
+    if (head && /^(null|~|\[\])$/.test(head[1].trim())) return;
+    let tw = null;
+    for (let i = s + 1; i < e; i++) {
+      const ln = ex[i], t = ln.trim();
+      if (!t || t.charAt(0) === '#') continue;
+      const ind = ln.length - ln.replace(/^\s+/, '').length;
+      if (/^-/.test(t) && ind === 0) {
+        if (tw) it.tunnels.push(tw);
+        tw = twEmpty();
+        const m = /^-\s*([A-Za-z_-]+):\s*(.*)$/.exec(t);
+        if (m) twSet(tw, m[1], m[2]);
+        continue;
+      }
+      if (!tw) continue;
+      const m = /^([A-Za-z_-]+):\s*(.*)$/.exec(t);
+      if (m) twSet(tw, m[1], m[2]);
+    }
+    if (tw) it.tunnels.push(tw);
+  }
+
+  function twToLines(tws) {
+    if (!tws || !tws.length) return ['websocket-tunnel: null'];
+    const out = ['websocket-tunnel:'];
+    tws.forEach(function (t) {
+      out.push('- tunnel_name: ' + yamlScalar(t.tunnel_name));
+      out.push('  name: ' + yamlScalar(t.name));
+      out.push('  target: ' + yamlScalar(t.target));
+      out.push('  type: ' + (t.type === 'tcp' ? 'tcp' : 'ssh'));
+      if (t.bind_address) out.push('  bind_address: ' + yamlScalar(t.bind_address));
+      if (t.user) out.push('  user: ' + yamlScalar(t.user));
+      if (t.auto_connect) out.push('  auto_connect: true');
+    });
+    return out;
+  }
+
   function parseRules(text) {
     const lines = String(text == null ? '' : text).split('\n');
     const st = { start: -1, end: 0, indent: 2, inline: '', items: [], lines: lines };
@@ -496,6 +567,7 @@ function initConfig() {
       }
     }
     if (cur) st.items.push(cur);
+    st.items.forEach(twSplit);
     return st;
   }
 
@@ -510,7 +582,8 @@ function initConfig() {
       out.push(ind + '- name: ' + yamlScalar(it.name));
       if (it.target) out.push(fld + 'target: ' + yamlScalar(it.target));
       if (it.domains) out.push(fld + 'domains: ' + yamlScalar(it.domains));
-      it.extra.forEach(function (l) { out.push(l === '' ? '' : fld + l); });
+      const tail = it.extra.concat(twToLines(it.tunnels));
+      tail.forEach(function (l) { out.push(l === '' ? '' : fld + l); });
     });
     return out;
   }
@@ -526,6 +599,42 @@ function initConfig() {
     markDirty(true);
     const re = parseRules(yamlText);
     st.start = re.start; st.end = re.end; st.indent = re.indent; st.inline = re.inline;
+  }
+
+  function twEditor(ri, it) {
+    const tws = it.tunnels || [];
+    let h = '<div class="twblock"><div class="tw-head">' +
+      '<span>端口隧道<em>把远端服务映射到本地端口 / 网页终端</em></span>' +
+      '<button type="button" class="btn-mini" data-act="tw-add" data-ri="' + ri + '">+ 新增隧道</button></div>';
+    if (!tws.length) {
+      h += '<div class="tw-empty">未配置隧道。SSH 类型在浏览器里开终端，TCP 类型在本地监听一个端口并用它访问远端服务。</div>';
+    }
+    tws.forEach(function (t, ti) {
+      const isTcp = t.type === 'tcp';
+      h += '<div class="tw"><div class="tw-hd">' +
+        '<span class="tw-n">隧道 #' + (ti + 1) + '</span>' +
+        '<span class="tw-tag ' + (isTcp ? 'tcp' : 'ssh') + '">' + (isTcp ? 'TCP 本地端口' : 'SSH 网页终端') + '</span>' +
+        '<button type="button" class="btn-mini danger" data-act="tw-del" data-ri="' + ri + '" data-ti="' + ti + '">删除</button></div>' +
+        '<div class="tw-grid">' +
+        twField(ri, ti, 'tunnel_name', '隧道标识', t.tunnel_name, '规则内唯一，如 home-ssh') +
+        twField(ri, ti, 'name', '显示名', t.name, '页面里展示的名字') +
+        '<label class="tw-f"><span>类型</span><select data-tw="type" data-ri="' + ri + '" data-ti="' + ti + '">' +
+        '<option value="ssh"' + (isTcp ? '' : ' selected') + '>SSH · 网页终端</option>' +
+        '<option value="tcp"' + (isTcp ? ' selected' : '') + '>TCP · 绑定本地端口</option></select></label>' +
+        twField(ri, ti, 'target', '远端地址', t.target, 'host:port，如 10.0.0.5:22') +
+        twField(ri, ti, 'bind_address', isTcp ? '本地监听地址（必填）' : '本地监听地址', t.bind_address, '如 127.0.0.1:18889') +
+        twField(ri, ti, 'user', 'SSH 用户', t.user, '密码在终端里手动输入') +
+        '<label class="tw-f tw-check"><input type="checkbox" data-tw="auto_connect" data-ri="' + ri + '" data-ti="' + ti + '"' +
+        (t.auto_connect ? ' checked' : '') + '><span>访问时自动连接</span></label>' +
+        '</div></div>';
+    });
+    return h + '</div>';
+  }
+
+  function twField(ri, ti, f, label, val, ph) {
+    return '<label class="tw-f"><span>' + esc(label) + '</span>' +
+      '<input class="mono" data-tw="' + f + '" data-ri="' + ri + '" data-ti="' + ti + '" value="' + esc(val || '') +
+      '" placeholder="' + esc(ph || '') + '"></label>';
   }
 
   function rulesEditor() {
@@ -550,7 +659,8 @@ function initConfig() {
         '<label class="rf"><span>隧道域名 / 网段<em>一行一个，支持 *.example.com、CIDR、单 IP</em></span>' +
         '<textarea class="mono" rows="4" data-ri="' + i + '" data-f="domains" placeholder="*.github.com&#10;10.0.0.0/8">' +
         esc(dm.join('\n')) + '</textarea></label>' +
-        '<details class="rule-more"><summary>更多字段 · headers / websocket-tunnel / wss-ech</summary>' +
+        twEditor(i, it) +
+        '<details class="rule-more"><summary>更多字段 · headers / wss-ech</summary>' +
         '<textarea class="mono" rows="6" data-ri="' + i + '" data-f="extra">' +
         esc((it.extra || []).join('\n')) + '</textarea></details>' +
         '</div>';
@@ -560,7 +670,22 @@ function initConfig() {
 
   function onRuleInput(e) {
     const t = e.target;
-    if (!t || !t.dataset || t.dataset.f == null || t.dataset.ri == null) return;
+    if (!t || !t.dataset) return;
+    if (t.dataset.tw != null) {
+      const ri = Number(t.dataset.ri), ti = Number(t.dataset.ti);
+      const it = rulesState.items[ri];
+      if (!it || !it.tunnels || !it.tunnels[ti]) return;
+      const tw = it.tunnels[ti];
+      const f = t.dataset.tw;
+      if (f === 'auto_connect') tw.auto_connect = !!t.checked;
+      else if (f === 'type') tw.type = (t.value === 'tcp' ? 'tcp' : 'ssh');
+      else tw[f] = t.value;
+      it.dirty = true;
+      syncRules();
+      if (f === 'type') renderForm();
+      return;
+    }
+    if (t.dataset.f == null || t.dataset.ri == null) return;
     const it = rulesState.items[Number(t.dataset.ri)];
     if (!it) return;
     const f = t.dataset.f;
@@ -585,6 +710,34 @@ function initConfig() {
     const b = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
     if (!b) return;
     const act = b.dataset.act;
+    if (act === 'tw-add' || act === 'tw-del') {
+      e.preventDefault();
+      const ri = Number(b.dataset.ri);
+      const it = rulesState.items[ri];
+      if (!it) return;
+      if (act === 'tw-add') {
+        it.tunnels = it.tunnels || [];
+        const t0 = twEmpty();
+        t0.tunnel_name = 'tunnel-' + (it.tunnels.length + 1);
+        t0.name = 'tunnel-' + (it.tunnels.length + 1);
+        it.tunnels.push(t0);
+        it.dirty = true;
+        syncRules();
+        renderForm();
+        const sel = formBody.querySelectorAll('.tw');
+        const last = sel[sel.length - 1];
+        if (last) { const inp = last.querySelector('input[data-tw="tunnel_name"]'); if (inp) inp.focus(); }
+      } else {
+        const ti = Number(b.dataset.ti);
+        const nm = (it.tunnels && it.tunnels[ti]) ? (it.tunnels[ti].name || it.tunnels[ti].tunnel_name) : '';
+        if (!confirm('删除隧道「' + (nm || '#' + (ti + 1)) + '」？')) return;
+        it.tunnels.splice(ti, 1);
+        it.dirty = true;
+        syncRules();
+        renderForm();
+      }
+      return;
+    }
     if (act !== 'rule-add' && act !== 'rule-del') return;
     e.preventDefault();
     if (act === 'rule-add') {

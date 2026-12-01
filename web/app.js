@@ -157,66 +157,60 @@ function yamlInsert(text, path, type, v) {
   return lines.join('\n');
 }
 
-/* ================= 结构化表单 schema ================= */
-
-const CFG_SCHEMA = [
+/* ================= 配置分区 schema ================= */
+/* 按“生效方式”划分：basic 全是启动期配置（改完必须重启），upstream 全是热生效 */
+const ZONES = [
   {
-    title: '服务与监听', fields: [
-      { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
-      { k: 'proxy_server.node_name', label: '节点名', type: 'str', cold: true, desc: '会带进错误信息，便于定位是哪份配置' },
-      { k: 'proxy_server.bind_address', label: '监听地址', type: 'str', cold: true, desc: '0.0.0.0 对外提供接入，127.0.0.1 只给本机' },
-      { k: 'proxy_server.bind_port', label: '监听端口', type: 'num', cold: true },
-      { k: 'proxy_server.max_conn', label: '最大连接数', type: 'num', cold: true, desc: '0 表示不限制' },
-      { k: 'proxy_server.upstream_timeout_ms', label: '上游建连超时', type: 'num', cold: true, unit: 'ms' },
-      { k: 'proxy_server.failover_switch_back_secs', label: '降级后回切', type: 'num', cold: true, unit: '秒', desc: '0 表示永不回切' }
+    id: 'basic',
+    title: '基本信息',
+    badge: '需重启',
+    badgeClass: 'restart',
+    desc: '服务身份、监听、TLS、连接限额、可观测性与日志。这些是进程启动期读取的配置，保存只写磁盘，要重启进程才生效。',
+    fields: [
+      { k: 'proxy_server.node_name', label: '节点名', type: 'str', desc: '会带进上游超时等错误信息，便于定位是哪份配置' },
+      { k: 'proxy_server.bind_address', label: '监听地址', type: 'str', desc: '0.0.0.0 对外提供接入，127.0.0.1 只给本机' },
+      { k: 'proxy_server.bind_port', label: '监听端口', type: 'num' },
+      { k: 'proxy_server.no_tls_enable', label: '明文监听', type: 'bool' },
+      { k: 'proxy_server.tls_enable', label: '启用 TLS', type: 'bool' },
+      { k: 'proxy_server.tls_cert_file', label: '证书文件', type: 'str' },
+      { k: 'proxy_server.tls_key_file', label: '私钥文件', type: 'str' },
+      { k: 'proxy_server.tls_bind_port', label: 'TLS 端口', type: 'num', desc: '留空默认监听端口 +1' },
+      { k: 'proxy_server.max_conn', label: '最大连接数', type: 'num', desc: '0 表示不限制' },
+      { k: 'proxy_server.upstream_timeout_ms', label: '上游建连超时', type: 'num', unit: 'ms' },
+      { k: 'proxy_server.failover_switch_back_secs', label: '降级后回切', type: 'num', unit: '秒', desc: '0 表示永不回切' },
+      { k: 'proxy_server.metrics_enable', label: '指标采集', type: 'bool' },
+      { k: 'proxy_server.prometheus_enable', label: 'Prometheus 导出', type: 'bool', desc: '依赖指标采集' },
+      { k: 'proxy_server.metrics_path', label: '指标路径', type: 'str' },
+      { k: 'proxy_server.healthz_enable', label: '健康检查', type: 'bool' },
+      { k: 'proxy_server.healthz_path', label: '健康检查路径', type: 'str' },
+      { k: 'proxy_server.log.enable', label: '落盘日志', type: 'bool', desc: '关闭后只保留 stderr 关键事件' },
+      { k: 'proxy_server.log.level', label: '级别', type: 'enum', opts: ['trace', 'debug', 'info', 'warn', 'error'] },
+      { k: 'proxy_server.log.path', label: '文件路径', type: 'str' },
+      { k: 'proxy_server.log.encoding', label: '格式', type: 'enum', opts: ['json', 'text'] },
+      { k: 'proxy_server.log.rolling', label: '滚动', type: 'enum', opts: ['never', 'minutely', 'hourly', 'daily'] },
+      { k: 'proxy_server.log.max_files', label: '保留份数', type: 'num' }
     ]
   },
   {
-    title: '入口协议', fields: [
+    id: 'upstream',
+    title: '上游规则',
+    badge: '立即生效',
+    badgeClass: 'live',
+    desc: '入口协议、Web UI、访问控制与直连策略。保存后直接热替换运行中的配置，不需要重启。',
+    fields: [
+      { k: 'proxy_server.enable', label: '启用服务', type: 'bool' },
       { k: 'proxy_server.http_proxy_enable', label: 'HTTP 代理', type: 'bool' },
       { k: 'proxy_server.https_proxy_enable', label: 'HTTPS CONNECT', type: 'bool' },
       { k: 'proxy_server.socks5_proxy_enable', label: 'SOCKS5 代理', type: 'bool' },
-      { k: 'proxy_server.no_tls_enable', label: '明文监听', type: 'bool', cold: true },
       { k: 'proxy_server.ws_proxy.enable', label: 'WS 接入端点', type: 'bool' },
       { k: 'proxy_server.ws_proxy.path', label: 'WS 路径', type: 'str' },
-      { k: 'proxy_server.ws_proxy.rate_limit_per_minute', label: 'WS 限速', type: 'num', unit: '次/分', desc: '按客户端 IP，0 表示不限制' }
-    ]
-  },
-  {
-    title: 'Web UI 与 TLS', fields: [
+      { k: 'proxy_server.ws_proxy.rate_limit_per_minute', label: 'WS 限速', type: 'num', unit: '次/分', desc: '按客户端 IP，0 表示不限制' },
       { k: 'proxy_server.web_ui.enable', label: '启用 Web UI', type: 'bool' },
-      { k: 'proxy_server.web_ui.path', label: 'UI 路径', type: 'str' },
-      { k: 'proxy_server.web_ui.assets_dir', label: '外置资源目录', type: 'str', cold: true, desc: '留空则用编译期内嵌版本' },
-      { k: 'proxy_server.tls_enable', label: '启用 TLS', type: 'bool', cold: true },
-      { k: 'proxy_server.tls_cert_file', label: '证书文件', type: 'str', cold: true },
-      { k: 'proxy_server.tls_key_file', label: '私钥文件', type: 'str', cold: true },
-      { k: 'proxy_server.tls_bind_port', label: 'TLS 端口', type: 'num', cold: true, desc: '留空默认监听端口 +1' }
-    ]
-  },
-  {
-    title: '访问控制', fields: [
+      { k: 'proxy_server.web_ui.path', label: 'UI 路径', type: 'str', desc: '改完当前地址立即失效，用新路径重新打开' },
+      { k: 'proxy_server.web_ui.assets_dir', label: '外置资源目录', type: 'str', desc: '留空则用编译期内嵌版本' },
       { k: 'proxy_server.allow_anonymous', label: '允许匿名', type: 'bool', desc: '仅在可信内网开启' },
       { k: 'proxy_server.allow_direct_access', label: '允许直连兜底', type: 'bool', desc: '未命中规则时是否放行直连' },
       { k: 'proxy_server.direct_access_mode', label: '直连模式', type: 'enum', opts: ['white', 'black'], desc: '白名单放行所列目标，黑名单拦截所列目标' }
-    ]
-  },
-  {
-    title: '可观测性', fields: [
-      { k: 'proxy_server.metrics_enable', label: '指标采集', type: 'bool', cold: true },
-      { k: 'proxy_server.prometheus_enable', label: 'Prometheus 导出', type: 'bool', cold: true, desc: '依赖指标采集' },
-      { k: 'proxy_server.metrics_path', label: '指标路径', type: 'str', cold: true },
-      { k: 'proxy_server.healthz_enable', label: '健康检查', type: 'bool', cold: true },
-      { k: 'proxy_server.healthz_path', label: '健康检查路径', type: 'str', cold: true }
-    ]
-  },
-  {
-    title: '日志', fields: [
-      { k: 'proxy_server.log.enable', label: '落盘日志', type: 'bool', cold: true, desc: '关闭后只保留 stderr 关键事件' },
-      { k: 'proxy_server.log.level', label: '级别', type: 'enum', opts: ['trace', 'debug', 'info', 'warn', 'error'], cold: true },
-      { k: 'proxy_server.log.path', label: '文件路径', type: 'str', cold: true },
-      { k: 'proxy_server.log.encoding', label: '格式', type: 'enum', opts: ['json', 'text'], cold: true },
-      { k: 'proxy_server.log.rolling', label: '滚动', type: 'enum', opts: ['never', 'minutely', 'hourly', 'daily'], cold: true },
-      { k: 'proxy_server.log.max_files', label: '保留份数', type: 'num', cold: true }
     ]
   }
 ];
@@ -414,9 +408,7 @@ function initConfig() {
         (v === null || v === undefined ? '' : esc(v)) + '"' + (v === null ? ' placeholder="未设置（null）"' : '') + '>';
     }
     return '<div class="frow' + (known ? '' : ' undef') + '">' +
-      '<label for="' + id + '">' + esc(f.label) +
-      (f.cold ? '<span class="cold">需重启</span>' : '') +
-      '</label>' +
+      '<label for="' + id + '">' + esc(f.label) + '</label>' +
       '<div class="fctl">' + control +
       (f.unit ? '<span class="unit">' + esc(f.unit) + '</span>' : '') +
       (known ? '' : '<span class="unit">未写入</span>') +
@@ -425,13 +417,67 @@ function initConfig() {
       '</div>';
   }
 
+  function ruleBrief(text) {
+    const lines = text.split('\n');
+    let inRules = false, baseInd = -1, cur = null;
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (!inRules) {
+        if (/^\s*rules:\s*$/.test(ln)) {
+          inRules = true;
+          baseInd = ln.length - ln.replace(/^\s+/, '').length;
+        }
+        continue;
+      }
+      if (!ln.trim() || /^\s*#/.test(ln)) continue;
+      const ind = ln.length - ln.replace(/^\s+/, '').length;
+      const t = ln.trim();
+      if (ind <= baseInd && !/^-/.test(t)) { inRules = false; continue; }
+      let m;
+      if ((m = /^-\s+name:\s*(.*)$/.exec(t))) {
+        if (cur) out.push(cur);
+        cur = { name: m[1].replace(/^['"]|['"]$/g, ''), target: '', domains: '' };
+      } else if (cur && (m = /^target:\s*(.*)$/.exec(t))) {
+        cur.target = m[1].replace(/^['"]|['"]$/g, '');
+      } else if (cur && (m = /^domains:\s*(.*)$/.exec(t))) {
+        cur.domains = m[1].replace(/^['"]|['"]$/g, '');
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function rulesBlock() {
+    const rs = ruleBrief(yamlText);
+    const root = window.PXY_UI_ROOT || '';
+    let h = '<div class="rules-brief"><div class="rb-head"><span>规则表共 <b>' + rs.length +
+      '</b> 条</span><a href="' + root + '/rules">去规则管理 →</a></div>';
+    if (!rs.length) {
+      h += '<div class="rb-empty">暂无规则，到规则管理里添加</div>';
+    } else {
+      h += rs.map(function (r) {
+        const n = r.domains ? r.domains.split(',').filter(function (x) { return x.trim(); }).length : 0;
+        return '<div class="rb-item"><span class="rb-name">' + esc(r.name) + '</span>' +
+          '<span class="rb-target mono">' + esc(r.target || '—') + '</span>' +
+          '<span class="rb-count">' + n + ' 个域名/网段</span></div>';
+      }).join('');
+    }
+    return h + '</div>';
+  }
+
   function renderForm() {
     const map = yamlScan(yamlText);
     let html = '';
-    CFG_SCHEMA.forEach(function (g) {
-      html += '<section class="fgroup"><h3>' + esc(g.title) + '</h3><div class="fgrid">';
-      g.fields.forEach(function (f) { html += fieldInput(f, null, map); });
-      html += '</div></section>';
+    ZONES.forEach(function (z) {
+      html += '<section class="zone"><div class="zone-head"><h3>' + esc(z.title) +
+        '</h3><span class="zone-badge ' + z.badgeClass + '">' + esc(z.badge) + '</span></div>' +
+        '<p class="zone-desc">' + esc(z.desc) + '</p><div class="fgrid">';
+      z.fields.forEach(function (f) { html += fieldInput(f, null, map); });
+      html += '</div>';
+      if (z.id === 'upstream') html += rulesBlock();
+      html += '<div class="zone-foot"><span class="zone-msg" id="zmsg_' + z.id + '"></span>' +
+        '<button class="btn-zone" data-zone="' + z.id + '">保存' + esc(z.title) + '</button></div></section>';
     });
     formBody.innerHTML = html;
 
@@ -446,10 +492,9 @@ function initConfig() {
       if (/^\s*-\s+name:/.test(ln) && cur) seen[cur] = (seen[cur] || 0) + 1;
     });
     if (seen.users) counts.push('用户 ' + seen.users + ' 个');
-    if (seen.rules) counts.push('规则 ' + seen.rules + ' 条');
     if (seen.dns_domains) counts.push('域名分组 ' + seen.dns_domains + ' 个');
     document.getElementById('readonlyHint').innerHTML = counts.length
-      ? '列表结构（' + counts.join('、') + '）不在表单里编辑，请切到 YAML 视图；直连白/黑名单同理。'
+      ? '列表结构（' + counts.join('、') + '）与规则的上游地址不在表单里编辑，请切到 YAML 视图或规则管理。'
       : '';
   }
 
@@ -466,6 +511,11 @@ function initConfig() {
     if (undef) renderForm();
     return true;
   }
+
+  formBody.addEventListener('click', function (e) {
+    const b = e.target.closest ? e.target.closest('.btn-zone') : null;
+    if (b) saveZone(b.dataset.zone, b);
+  });
 
   formBody.addEventListener('change', function (e) {
     const t = e.target;
@@ -496,6 +546,50 @@ function initConfig() {
     }
   }
 
+  function zoneTip(id, text, cls) {
+    const el = document.getElementById('zmsg_' + id);
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'zone-msg' + (cls ? ' ' + cls : '');
+  }
+
+  async function saveZone(id, btn) {
+    const z = ZONES.find(function (x) { return x.id === id; });
+    if (!z) return;
+    btn.disabled = true;
+    zoneTip(id, '校验中…', '');
+    try {
+      const d = await api('api/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ yaml: yamlText })
+      });
+      if (d.ok) {
+        let text, cls;
+        if (id === 'basic') {
+          text = '已保存，需重启进程后生效';
+          cls = 'warn';
+        } else if (d.restart_required) {
+          text = '已保存，但本次改动含启动期字段，需重启才生效';
+          cls = 'warn';
+        } else {
+          text = '已保存，已立即生效';
+          cls = 'ok';
+        }
+        markDirty(false);
+        await load();
+        markDirty(false);
+        zoneTip(id, text, cls);
+      } else {
+        zoneTip(id, d.error || '保存失败', 'err');
+      }
+    } catch (e) {
+      zoneTip(id, '保存失败：' + e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function save() {
     btnSave.disabled = true;
     setMsg('校验中…', true);
@@ -506,7 +600,7 @@ function initConfig() {
         body: JSON.stringify({ yaml: yamlText })
       });
       if (d.ok) {
-        setMsg('已保存' + (d.restart_required ? '，部分字段需重启进程生效' : ''), true);
+        setMsg('已保存' + (d.restart_required ? '，部分字段需重启进程生效' : '，已立即生效'), true);
         markDirty(false);
         await load();
         markDirty(false);
@@ -528,6 +622,7 @@ function initConfig() {
       const v = btn.dataset.view;
       document.getElementById('paneForm').hidden = v !== 'form';
       document.getElementById('paneYaml').hidden = v !== 'yaml';
+      document.getElementById('btnSave').hidden = v !== 'yaml';
       if (v === 'form') {
         // 从 YAML 切回：以文本为准重新解析
         yamlText = ta.value;

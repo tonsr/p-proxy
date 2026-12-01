@@ -208,6 +208,10 @@ pub struct WsProxyConfig {
 pub struct WebUiConfig {
     pub enable: bool,
     pub path: String,
+    /// 外置静态资源目录（磁盘优先，缺文件回退编译期内嵌版本）。
+    /// 为空表示只用内嵌资源。启动期字段，改动需重启生效。
+    #[serde(default)]
+    pub assets_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -463,6 +463,42 @@ TLS 监听端口只服务 `web_ui.path` 与 `ws_proxy.path`，代理端口行为
 
 ---
 
+## Web UI
+
+`web_ui.enable: true` 后访问 `/ui`（Basic Auth，第一个 `is_admin=true` 的账号）。四个页面：
+
+| 路径 | 用途 |
+| --- | --- |
+| `/ui` | 概览：连接数、实时上下行、累计流量、节点信息、规则与降级状态，2 秒刷新 |
+| `/ui/config` | 在线编辑 `config.yaml`，保存前完整校验 + 原子写盘 |
+| `/ui/stats` | 今日按用户请求量（UTC）与实时连接摘要 |
+| `/ui/logs` | 结构化日志：级别着色、level 过滤、关键字搜索、自动刷新 |
+
+数据由 JSON 接口提供，页面本身是纯静态资源：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /ui/api/overview` | 节点、连接、字节、降级、开关状态、规则表 |
+| `GET /ui/api/logs?level=&q=&limit=` | 解析后的日志（倒序，最新在前） |
+| `GET /ui/api/stats` | 今日按用户请求量 |
+| `GET /ui/api/config` | `config.yaml` 原文 |
+| `POST /ui/api/config` | 保存（JSON `{"yaml": "..."}`） |
+
+### 外置静态资源
+
+静态页面编译期已内嵌进二进制，单文件分发无需额外目录。若想改 UI 而不重编译：
+
+```yaml
+proxy_server:
+  web_ui:
+    assets_dir: /opt/pxy/www    # 容器内路径；宿主对应 /storage/pxy/www
+```
+
+读取顺序是**磁盘优先、缺失回退内嵌**，响应头 `x-asset-source` 会标明 `disk` 还是 `embedded`。
+只映射固定的六个文件名，不接受任意路径，天然挡住目录穿越。
+
+---
+
 ## 安全须知
 
 按风险从高到低：

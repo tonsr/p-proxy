@@ -42,6 +42,7 @@ proxy_server:
   web_ui:
     enable: true
     path: /ui
+    assets_dir: null            # 外置静态资源目录；为空则用编译期内嵌版本（改 UI 可免重编译）
 
   # TLS 只服务 /ui 与 /ws，不影响代理端口
   tls_enable: false

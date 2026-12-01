@@ -103,6 +103,14 @@ th { color: var(--muted); font-weight:500; }
 .hint { color: var(--muted); font-size:0.85rem; line-height:1.5; margin:0 0 1rem; }
 "#;
 
+// 编译期内嵌的静态资源：外置目录缺失对应文件时回退到这里，保证单文件分发仍可用。
+const WEB_INDEX: &str = include_str!("../web/index.html");
+const WEB_CONFIG: &str = include_str!("../web/config.html");
+const WEB_STATS: &str = include_str!("../web/stats.html");
+const WEB_LOGS: &str = include_str!("../web/logs.html");
+const WEB_CSS: &str = include_str!("../web/app.css");
+const WEB_JS: &str = include_str!("../web/app.js");
+
 fn layout(active: &str, title: &str, content: &str, flash: Option<(&str, bool)>) -> String {
     let nav = [
         ("/ui/config", "配置"),
@@ -151,6 +159,272 @@ async fn apply_config(state: &AppState, new_cfg: &Config) -> anyhow::Result<()> 
     crate::apply_runtime_config(state, new_cfg, true).await
 }
 
+
+fn json_resp(body: String) -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(Full::new(Bytes::from(body)).boxed())
+        .unwrap()
+}
+
+fn resp_static(mime: &str, body: String, source: &str) -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", mime)
+        .header("cache-control", "no-store")
+        .header("x-asset-source", source)
+        .body(Full::new(Bytes::from(body)).boxed())
+        .unwrap()
+}
+
+fn text_resp(code: StatusCode, body: String) -> Response<BoxBody<Bytes, Infallible>> {
+    Response::builder()
+        .status(code)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(body)).boxed())
+        .unwrap()
+}
+
+/// 路径 → 固定资源名。只映射白名单内的名字，天然挡住 ../ 之类的穿越。
+fn static_route(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/ui" | "/ui/overview" => ("index.html", "text/html; charset=utf-8"),
+        "/ui/config" => ("config.html", "text/html; charset=utf-8"),
+        "/ui/stats" => ("stats.html", "text/html; charset=utf-8"),
+        "/ui/logs" => ("logs.html", "text/html; charset=utf-8"),
+        "/ui/app.css" => ("app.css", "text/css; charset=utf-8"),
+        "/ui/app.js" => ("app.js", "application/javascript; charset=utf-8"),
+        _ => return None,
+    })
+}
+
+/// 读资源：外置目录优先（便于热改 UI 不重编译），缺失则回退内嵌。返回 (内容, 来源)。
+fn read_asset(cfg: &Config, name: &str) -> Option<(String, &'static str)> {
+    if let Some(dir) = cfg
+        .proxy_server
+        .web_ui
+        .as_ref()
+        .and_then(|w| w.assets_dir.as_deref())
+        .filter(|d| !d.is_empty())
+    {
+        let p = std::path::Path::new(dir).join(name);
+        if p.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                return Some((s, "disk"));
+            }
+        }
+    }
+    let embedded = match name {
+        "index.html" => WEB_INDEX,
+        "config.html" => WEB_CONFIG,
+        "stats.html" => WEB_STATS,
+        "logs.html" => WEB_LOGS,
+        "app.css" => WEB_CSS,
+        "app.js" => WEB_JS,
+        _ => return None,
+    };
+    Some((embedded.to_string(), "embedded"))
+}
+
+/// 上游目标的简短展示。
+fn target_label(t: &UpstreamTarget) -> String {
+    match t {
+        UpstreamTarget::HttpProxy { host, port } => format!("HTTP {host}:{port}"),
+        UpstreamTarget::Socks5Proxy { host, port } => format!("SOCKS5 {host}:{port}"),
+        UpstreamTarget::WsProxy { url_template, .. } => url_template.clone(),
+    }
+}
+
+/// 概览接口：节点、连接、字节、降级、开关状态、规则表。前端据此算速率。
+async fn overview_json(state: &AppState, cfg: &Config, rules: &CompiledRules) -> String {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (m, asset) = {
+        let g = state.read().await;
+        (g.metrics.clone(), read_asset(cfg, "index.html").map(|(_, s)| s).unwrap_or("embedded"))
+    };
+    let node = cfg.proxy_server.node_name.as_deref().unwrap_or("unknown");
+    let ver = cfg.version.as_deref().unwrap_or("");
+    let log_on = cfg.proxy_server.log.as_ref().map(|l| l.enable).unwrap_or(false);
+    let metrics_on = cfg.proxy_server.metrics_enable && cfg.proxy_server.prometheus_enable;
+    let rule_rows: Vec<serde_json::Value> = rules
+        .rules
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "targets": r.targets.iter().map(target_label).collect::<Vec<_>>(),
+                "domains": r.patterns.len(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "ts": now,
+        "uptime": now.saturating_sub(m.start_unix()),
+        "node": node,
+        "version": ver,
+        "conns_active": m.conns_active.load(Ordering::Relaxed).max(0),
+        "conns_total": m.conns_total.load(Ordering::Relaxed),
+        "conns_rejected": m.conns_rejected.load(Ordering::Relaxed),
+        "bytes_in": m.bytes_in.load(Ordering::Relaxed),
+        "bytes_out": m.bytes_out.load(Ordering::Relaxed),
+        "upstream_errors": m.upstream_errors.load(Ordering::Relaxed),
+        "fallbacks": m.upstream_fallbacks.load(Ordering::Relaxed),
+        "auth_failures": m.auth_failures.load(Ordering::Relaxed),
+        "metrics": metrics_on,
+        "log": log_on,
+        "events": cfg.events.system.enable,
+        "asset": asset,
+        "rules": rule_rows,
+    })
+    .to_string()
+}
+
+fn ts_short(ts: &str) -> String {
+    if ts.len() >= 19 && ts.as_bytes().get(10) == Some(&b'T') {
+        format!("{} {}", &ts[5..10], &ts[11..19])
+    } else {
+        ts.to_string()
+    }
+}
+
+/// 把一行日志解析成 (时间, 级别, 消息)；非 JSON 行原样返回。
+fn parse_log_line(line: &str) -> (String, String, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+        let ts = v.get("timestamp").and_then(|x| x.as_str()).unwrap_or("");
+        let lv = v
+            .get("level")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_uppercase();
+        let msg = v
+            .pointer("/fields/message")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| line.to_string());
+        return (ts_short(ts), lv, msg);
+    }
+    (String::new(), String::new(), line.to_string())
+}
+
+/// 日志接口：支持 level 过滤、关键字搜索、条数限制，倒序返回最新在前。
+fn logs_json(cfg: &Config, query: Option<&str>) -> String {
+    const MAX_LINES: usize = 5000;
+    let mut level = String::new();
+    let mut kw = String::new();
+    let mut limit: usize = 500;
+    if let Some(qs) = query {
+        for kv in qs.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                let dv = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                match k {
+                    "level" => level = dv.to_uppercase(),
+                    "q" => kw = dv,
+                    "limit" => limit = dv.parse().unwrap_or(500),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let limit = limit.clamp(1, MAX_LINES);
+    let log_path = cfg
+        .proxy_server
+        .log
+        .as_ref()
+        .map(|l| l.path.clone())
+        .unwrap_or_else(|| "proxy.log".to_string());
+    let (text, err) = match std::fs::read_to_string(&log_path) {
+        Ok(s) => (s, String::new()),
+        Err(e) => (String::new(), format!("读取日志失败：{e}")),
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let total = all.len();
+    let kw_l = kw.to_lowercase();
+    let mut picked: Vec<serde_json::Value> = Vec::new();
+    for line in all.iter().rev() {
+        if picked.len() >= limit {
+            break;
+        }
+        let (ts, lv, msg) = parse_log_line(line);
+        if !level.is_empty() && lv != level {
+            continue;
+        }
+        if !kw_l.is_empty()
+            && !msg.to_lowercase().contains(&kw_l)
+            && !line.to_lowercase().contains(&kw_l)
+        {
+            continue;
+        }
+        picked.push(serde_json::json!({"ts": ts, "level": lv, "msg": msg}));
+    }
+    let matched = picked.len();
+    serde_json::json!({
+        "total": total,
+        "matched": matched,
+        "path": log_path,
+        "error": err,
+        "lines": picked,
+    })
+    .to_string()
+}
+
+async fn stats_json(stats: &DailyStats) -> String {
+    let items = stats.snapshot_today().await;
+    let rows: Vec<serde_json::Value> = items
+        .iter()
+        .map(|(u, c)| serde_json::json!({"user": u, "count": c}))
+        .collect();
+    serde_json::json!({"today": rows}).to_string()
+}
+
+/// 统一的配置保存流程：解析 → 校验 → 热应用 → 原子写盘。
+/// 返回 Ok(true) 表示已落盘但含启动期字段、需重启才完全生效。
+async fn save_config_text(state: &AppState, text: &str) -> Result<bool, String> {
+    let new_cfg: Config = match serde_yaml::from_str::<Config>(text) {
+        Ok(c) => c,
+        Err(e) => {
+            let loc = e
+                .location()
+                .map(|l| format!("第 {} 行第 {} 列: ", l.line() + 1, l.column() + 1))
+                .unwrap_or_default();
+            return Err(format!("YAML 解析失败 {loc}{e}"));
+        }
+    };
+    if let Err(e) = crate::config::validate_config(&new_cfg) {
+        return Err(format!("校验失败：{e}"));
+    }
+    let apply = crate::apply_runtime_config(state, &new_cfg, false).await;
+    let cfg_path = {
+        let g = state.read().await;
+        g.config_path.clone()
+    };
+    let tmp = format!("{cfg_path}.tmp{}", std::process::id());
+    std::fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &cfg_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换配置文件失败：{e}"));
+    }
+    match apply {
+        Ok(()) => Ok(false),
+        Err(e) => {
+            let s = e.to_string();
+            if s.contains("启动期配置") {
+                Ok(true)
+            } else {
+                Err(format!("已写入但热应用失败：{s}"))
+            }
+        }
+    }
+}
+
 fn page_config(text: &str) -> String {
     format!(
         r#"<div class="card">
@@ -185,8 +459,48 @@ pub async fn handle_ui(
     };
     let query = req.uri().query().map(|s| s.to_string());
 
-    // 配置在线修改：唯一入口 /ui/config（/ui 等同），保存前完整校验 + 原子写盘 + 热应用（冷字段提示重启）
-    if path == "/ui/config" || path == "/ui" {
+    // ---------- 静态资源与 JSON API：外置目录优先，缺失回退内嵌 ----------
+    if path == "/ui/api/overview" {
+        return Ok(json_resp(overview_json(&state, cfg, rules).await));
+    }
+    if path == "/ui/api/logs" {
+        return Ok(json_resp(logs_json(cfg, query.as_deref())));
+    }
+    if path == "/ui/api/stats" {
+        return Ok(json_resp(stats_json(stats).await));
+    }
+    if path == "/ui/api/config" {
+        if req.method() == Method::POST {
+            let body = req.collect().await?.to_bytes();
+            let v: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let text = v.get("yaml").and_then(|x| x.as_str()).unwrap_or("");
+            let out = match save_config_text(&state, text).await {
+                Ok(need_restart) => {
+                    serde_json::json!({"ok": true, "restart_required": need_restart})
+                }
+                Err(e) => serde_json::json!({"ok": false, "error": e}),
+            };
+            return Ok(json_resp(out.to_string()));
+        }
+        let cfg_path = {
+            let g = state.read().await;
+            g.config_path.clone()
+        };
+        let yaml = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        return Ok(json_resp(serde_json::json!({"yaml": yaml}).to_string()));
+    }
+    if req.method() == Method::GET {
+        if let Some((name, mime)) = static_route(&path) {
+            if let Some((body, source)) = read_asset(cfg, name) {
+                return Ok(resp_static(mime, body, source));
+            }
+        }
+    }
+
+
+    // 配置保存（旧表单入口）：POST /ui/config，返回纯文本结果；新页面走 /ui/api/config
+    if path == "/ui/config" && req.method() == Method::POST {
         if req.method() == Method::POST {
             let body = req.collect().await?.to_bytes();
             let form = String::from_utf8_lossy(&body).to_string();
@@ -323,6 +637,11 @@ pub async fn handle_ui(
             new_cfg.proxy_server.web_ui = Some(crate::config::WebUiConfig {
                 enable: has(&form, "web_ui_enable"),
                 path: form_val(&form, "web_ui_path").unwrap_or_else(|| "/ui".to_string()),
+                assets_dir: cfg
+                    .proxy_server
+                    .web_ui
+                    .as_ref()
+                    .and_then(|w| w.assets_dir.clone()),
             });
             // 监听/TLS/日志/审计存储属于冷字段：本页不提供，apply_config 会强制沿用运行中的值
             match apply_config(&state, &new_cfg).await {

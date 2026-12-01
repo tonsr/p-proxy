@@ -3,6 +3,7 @@ WORKDIR /app
 # 只拷贝构建必需的内容：不要 COPY .，否则本地 config.yaml 会进镜像层
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY web ./web
 RUN apk add --no-cache pkgconfig openssl-dev openssl-libs-static gcc musl-dev
 RUN export OPENSSL_STATIC="1" && cargo build --release
 

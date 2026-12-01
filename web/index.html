@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>概览 · p-proxy</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body data-page="overview">
+<aside class="sidebar">
+  <div class="brand">p-<span>proxy</span></div>
+  <nav>
+    <a href="/ui" class="active">概览</a>
+    <a href="/ui/config">配置</a>
+    <a href="/ui/stats">统计</a>
+    <a href="/ui/logs">日志</a>
+  </nav>
+  <div class="sidefoot">
+    <a href="/ui/rules">规则管理</a>
+    <a href="/ui/users">用户管理</a>
+    <a href="/ui/dns">域名解析</a>
+    <a href="/healthz" target="_blank">健康检查</a>
+    <a href="/metrics" target="_blank">原始指标</a>
+  </div>
+</aside>
+<main class="main">
+  <div class="topbar">
+    <h1>概览</h1>
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">连接中…</span></div>
+  </div>
+
+  <section class="grid">
+    <div class="stat"><div class="k">活跃连接</div><div class="v" id="sActive">–</div></div>
+    <div class="stat"><div class="k">下行速率</div><div class="v" id="sDown">–</div></div>
+    <div class="stat"><div class="k">上行速率</div><div class="v" id="sUp">–</div></div>
+    <div class="stat"><div class="k">累计流量 下行 / 上行</div><div class="v sm" id="sTotal">–</div></div>
+  </section>
+
+  <section class="card">
+    <h2>节点</h2>
+    <div class="kv" id="nodeInfo"><div class="k">状态</div><div class="v">加载中…</div></div>
+  </section>
+
+  <section class="card">
+    <h2>规则 <span class="muted" id="ruleCount"></span></h2>
+    <table>
+      <thead><tr><th style="width:180px">名称</th><th>上游（按序降级）</th><th style="width:110px">域名/网段</th></tr></thead>
+      <tbody id="rules"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script src="/ui/app.js"></script>
+</body>
+</html>

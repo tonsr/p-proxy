@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>配置 · p-proxy</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body data-page="config">
+<aside class="sidebar">
+  <div class="brand">p-<span>proxy</span></div>
+  <nav>
+    <a href="/ui">概览</a>
+    <a href="/ui/config" class="active">配置</a>
+    <a href="/ui/stats">统计</a>
+    <a href="/ui/logs">日志</a>
+  </nav>
+  <div class="sidefoot">
+    <a href="/ui/rules">规则管理</a>
+    <a href="/ui/users">用户管理</a>
+    <a href="/ui/dns">域名解析</a>
+    <a href="/healthz" target="_blank">健康检查</a>
+    <a href="/metrics" target="_blank">原始指标</a>
+  </div>
+</aside>
+<main class="main">
+  <div class="topbar">
+    <h1>配置</h1>
+    <div class="row">
+      <span class="msg" id="msg"></span>
+      <button class="btn-ghost" id="btnReload">重新加载</button>
+      <button id="btnSave">校验并保存</button>
+    </div>
+  </div>
+
+  <p class="hint">在线编辑 <code>config.yaml</code>。保存前做完整校验（解析 + 字段语义），任一失败不落盘、不部分生效。
+  冷字段（监听地址/端口、TLS、日志、指标、<code>max_conn</code>、<code>node_name</code>、<code>upstream_timeout_ms</code>、<code>assets_dir</code>）写入后需重启进程才生效。</p>
+
+  <div class="card">
+    <textarea id="yaml" spellcheck="false" placeholder="加载中…"></textarea>
+  </div>
+</main>
+<script src="/ui/app.js"></script>
+</body>
+</html>

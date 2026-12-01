@@ -36,6 +36,11 @@ impl Metrics {
         }
     }
 
+    /// 启动时刻（unix 秒），供 UI 计算运行时长。
+    pub fn start_unix(&self) -> u64 {
+        self.start_unix
+    }
+
     #[inline]
     pub fn on_accept(&self) {
         if !self.enabled {

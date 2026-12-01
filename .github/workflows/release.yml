@@ -54,6 +54,7 @@ jobs:
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/p-proxy" "dist/${NAME}/"
           cp config.example.yaml README.md LICENSE "dist/${NAME}/"
+          cp -r web "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -97,6 +98,7 @@ jobs:
           mkdir -p "dist/${NAME}"
           cp "target/x86_64-pc-windows-gnu/release/p-proxy.exe" "dist/${NAME}/"
           cp config.example.yaml README.md LICENSE "dist/${NAME}/"
+          cp -r web "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -145,6 +147,7 @@ jobs:
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/p-proxy" "dist/${NAME}/"
           cp config.example.yaml README.md LICENSE "dist/${NAME}/"
+          cp -r web "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -186,6 +189,7 @@ jobs:
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/p-proxy" "dist/${NAME}/"
           cp config.example.yaml README.md LICENSE "dist/${NAME}/"
+          cp -r web "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 

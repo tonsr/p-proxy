@@ -564,6 +564,49 @@ docker run -d --name p-proxy -p 51080:51080 -v ${PWD}/config.yaml:/app/config.ya
 
 ---
 
+## 事件流（/events）
+
+给外部系统看的状态通道：p-proxy 只负责**推**，不做阈值判断、不发通知。要告警就订阅一层适配器，按钉钉/飞书/Prometheus 等各自协议转发。
+
+**和日志页的分工**：日志页读的是 `log.path` 落盘的 tracing 文件；连接明细（每条连接的 open/close、字节数）由 `events.client` 写 SQLite。这两条都不是事件流，事件流只承载低频的系统状态与聚合指标。
+
+**接入**
+
+```bash
+# 头鉴权（服务端适配器）
+wscat -c ws://127.0.0.1:1081/events -H "Authorization: Basic $(printf 'admin:admin' | base64)"
+# 或 query token（浏览器 WebSocket 没法带头）
+wscat -c "ws://127.0.0.1:1081/events?token=admin%3Aadmin"
+```
+
+鉴权要求 `is_admin` 用户。连接数由 `events.stream.max_conns` 限制，超出返回 429。
+
+**信封**：每条消息都带节点元信息，便于多节点汇总。
+
+```json
+{"v":1,"ts":1796175514337,"node":"home-gw","ver":"0.4.0","type":"state","event":"tunnel.fail","data":{...}}
+```
+
+**事件类型**
+
+| type | event | 说明 |
+|---|---|---|
+| `hello` | `stream.open` | 连接建立，带 schema 版本与事件清单 |
+| `system` | `service.start` / `service.stop` | 进程生命周期 |
+| `system` | `config.reload` | 配置被保存并热应用，`data.detail` 带规则条数 |
+| `state` | `tunnel.up` | 隧道绑定成功，`data` 含 key / bind / target |
+| `state` | `tunnel.fail` | 端口冲突或绑定失败，`data.error` 是原始错误 |
+| `metric` | `stats.tick` | 每 `interval_secs` 一次：`active_conns`、`ws_conns`、`bytes_in/out`（本区间增量）、`bytes_in_per_s`、`upstream_errors`、`upstream_fallbacks`、`conns_rejected` |
+| `lagged` | `stream.lagged` | 客户端消费太慢被跳过，`data.dropped` 为丢弃条数，不重放 |
+
+吞吐曲线直接用 `stats.tick` 的 `bytes_*_per_s`，不用自己算差分。
+
+**行为约束**
+
+- 无订阅者时不序列化、不分配，事件直接丢弃（不回放、不落盘）
+- 慢客户端只影响它自己：环形缓冲满了丢旧消息并下发 lagged，绝不反压代理主路径
+- 事件同时可打一条 tracing（`target=pxy.event`，`events.stream.log`），日志级别由 `log.level` 控制
+
 ## 降级与可观测性
 
 **上游降级**：`target` 写多个上游，按顺序尝试；全部失败时错误信息逐条列出每个目标的失败原因。

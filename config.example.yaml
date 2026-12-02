@@ -124,3 +124,17 @@ proxy_server:
         ech_doh_lookup: false
         ech_doh_cloudflare: false
       tunnels: null
+
+# 实时事件流（WebSocket 广播）。
+# 定位：只对外推"系统状态 + 聚合指标"，不做任何告警判断；
+#       要告警就自己订阅一层适配器，按自己的协议转发。
+# 连接明细（每条连接的开/关、字节数）不走这里，仍由 events.client 落 SQLite 给日志页与审计用。
+events:
+  stream:
+    enable: true
+    path: /events            # WS 升级端点；鉴权沿用 UI 的 Basic（要求 admin），或 ?token=user:pass
+    max_conns: 16            # 同时在线订阅数上限，超出直接 429
+    queue: 1024              # 每个订阅者的环形缓冲；跟不上只丢旧消息并下发 lagged
+    ping_secs: 25            # 心跳间隔
+    interval_secs: 10        # stats.tick 上报间隔
+    log: true                # 同时打一条 tracing（target=pxy.event），便于容器日志采集

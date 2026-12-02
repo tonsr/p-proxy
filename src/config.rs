@@ -19,6 +19,9 @@ pub struct EventsConfig {
     pub system: SystemEventsConfig,
     #[serde(default)]
     pub client: ClientEventsConfig,
+    /// 实时事件流（WebSocket 广播）。只负责把事件推出去，要不要告警由订阅方决定。
+    #[serde(default)]
+    pub stream: EventsStreamConfig,
 }
 
 impl Default for EventsConfig {
@@ -26,8 +29,64 @@ impl Default for EventsConfig {
         Self {
             system: SystemEventsConfig::default(),
             client: ClientEventsConfig::default(),
+            stream: EventsStreamConfig::default(),
         }
     }
+}
+
+/// 实时事件流：单向下发，无订阅者时事件直接丢弃（不做回放、不落盘）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EventsStreamConfig {
+    #[serde(default)]
+    pub enable: bool,
+    /// HTTP 路径，需 WS 升级访问。默认 /events。
+    #[serde(default = "default_stream_path")]
+    pub path: String,
+    /// 同时在线订阅数上限，超出直接 429。
+    #[serde(default = "default_stream_max_conns")]
+    pub max_conns: usize,
+    /// 每个订阅者的环形缓冲深度；跟不上就丢最旧的并下发 lagged 提示。
+    #[serde(default = "default_stream_queue")]
+    pub queue: usize,
+    /// 心跳间隔（秒）。
+    #[serde(default = "default_stream_ping")]
+    pub ping_secs: u64,
+    /// 定期指标上报间隔（秒）：活跃连接、吞吐增量、失败计数。
+    #[serde(default = "default_stream_interval")]
+    pub interval_secs: u64,
+    /// 事件是否同时打一条 tracing 日志（target=pxy.event），方便容器日志采集。
+    #[serde(default = "default_true")]
+    pub log: bool,
+}
+
+impl Default for EventsStreamConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            path: default_stream_path(),
+            max_conns: default_stream_max_conns(),
+            queue: default_stream_queue(),
+            ping_secs: default_stream_ping(),
+            interval_secs: default_stream_interval(),
+            log: true,
+        }
+    }
+}
+
+fn default_stream_path() -> String {
+    "/events".to_string()
+}
+fn default_stream_max_conns() -> usize {
+    16
+}
+fn default_stream_queue() -> usize {
+    1024
+}
+fn default_stream_ping() -> u64 {
+    25
+}
+fn default_stream_interval() -> u64 {
+    10
 }
 
 fn default_events_dir() -> String {

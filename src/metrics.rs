@@ -15,6 +15,10 @@ pub struct Metrics {
     pub auth_failures: AtomicU64,
     /// 上游降级发生次数（优选失败、切到备选）。
     pub upstream_fallbacks: AtomicU64,
+    /// 当前活跃的 WS 隧道连接数（客户端 <-> 本机 <-> 上游）。
+    pub ws_active: AtomicI64,
+    /// WS 连接累计数。
+    pub ws_total: AtomicU64,
 }
 
 impl Metrics {
@@ -33,7 +37,26 @@ impl Metrics {
             upstream_errors: AtomicU64::new(0),
             auth_failures: AtomicU64::new(0),
             upstream_fallbacks: AtomicU64::new(0),
+            ws_active: AtomicI64::new(0),
+            ws_total: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn on_ws_open(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.ws_total.fetch_add(1, Ordering::Relaxed);
+        self.ws_active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn on_ws_close(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.ws_active.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// 启动时刻（unix 秒），供 UI 计算运行时长。

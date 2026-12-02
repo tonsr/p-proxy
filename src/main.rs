@@ -177,11 +177,20 @@ fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpe
 /// 启动隧道监听。绑定失败不当作致命错误：记 Failed 状态交给 UI 亮红灯，其余隧道照常工作。
 fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> TunnelHandle {
     let status = std::sync::Arc::new(std::sync::Mutex::new(TunnelStatus::Listening));
+    let ev_key = spec.key.clone();
+    let ev_bind = spec.bind_addr.to_string();
+    let ev_target = format!("{}:{}", spec.target_host, spec.target_port);
     let std_listener = match std::net::TcpListener::bind(spec.bind_addr) {
         Ok(l) => l,
         Err(e) => {
             let msg = format!("{e}");
             tracing::warn!(tunnel = %spec.key, bind = %spec.bind_addr, "tcp tunnel bind failed: {msg}");
+            events.note("tunnel.fail", || {
+                serde_json::json!({
+                    "key": ev_key, "bind": ev_bind, "target": ev_target,
+                    "reason": "bind_failed", "error": msg,
+                })
+            });
             *status.lock().unwrap() = TunnelStatus::Failed(msg);
             return TunnelHandle { spec, status, handle: None };
         }
@@ -205,6 +214,9 @@ fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> TunnelHandle {
     let rule = spec.rule.clone();
     let (host, port) = (spec.target_host.clone(), spec.target_port);
     let key = spec.key.clone();
+    events.note("tunnel.up", || {
+        serde_json::json!({ "key": ev_key, "bind": ev_bind, "target": ev_target })
+    });
     let st = std::sync::Arc::clone(&status);
     let handle = tokio::spawn(async move {
         let r = run_tcp_tunnel_listener(listener, bind_addr, rule, host, port, events).await;
@@ -229,13 +241,15 @@ async fn main() -> anyhow::Result<()> {
     let _ = FAILOVER_SWITCH_BACK.set(std::time::Duration::from_secs(
         cfg.proxy_server.failover_switch_back_secs.unwrap_or(60),
     ));
-    let _ = METRICS.set(Arc::new(metrics::Metrics::new(cfg.proxy_server.metrics_enable)));
+    // 事件流要报活跃连接/吞吐，所以开流时即便 metrics 关着也得计数（几个原子操作，成本可忽略）
+    let metrics_on = cfg.proxy_server.metrics_enable || cfg.events.stream.enable;
+    let _ = METRICS.set(Arc::new(metrics::Metrics::new(metrics_on)));
 
     // 降级留痕：审计类能力被关闭时，必须不受 log.enable 控制地打到 stderr，避免"静默降级"。
     if !cfg.proxy_server.log.as_ref().map(|l| l.enable).unwrap_or(false) {
         eprintln!("WARN: proxy_server.log.enable=false —— 运行日志未落盘，仅保留 stderr 关键事件");
     }
-    if !cfg.proxy_server.metrics_enable {
+    if !metrics_on {
         eprintln!("WARN: metrics_enable=false —— 指标采集关闭，/metrics 不可用");
     }
     if !cfg.events.system.enable {
@@ -273,6 +287,59 @@ async fn main() -> anyhow::Result<()> {
         let h = spawn_tunnel(spec, Arc::clone(&events));
         tunnel_handles.insert(key, h);
     }
+    // 事件流定时快照：活跃连接、WS 连接、吞吐增量、失败计数。
+    // 吞吐曲线直接用某个段里的 bytes/s，下游不用自己轮询算差分。
+    if cfg.events.stream.enable {
+        let ev = Arc::clone(&events);
+        let secs = cfg.events.stream.interval_secs.max(5);
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // 跳过立刻触发的那一次
+            let mut prev_in = 0u64;
+            let mut prev_out = 0u64;
+            loop {
+                ticker.tick().await;
+                let m = metrics();
+                let (active, ws, total, ws_total, b_in, b_out, errs, rej, fb) = match m {
+                    Some(m) => (
+                        m.conns_active.load(Ordering::Relaxed),
+                        m.ws_active.load(Ordering::Relaxed),
+                        m.conns_total.load(Ordering::Relaxed),
+                        m.ws_total.load(Ordering::Relaxed),
+                        m.bytes_in.load(Ordering::Relaxed),
+                        m.bytes_out.load(Ordering::Relaxed),
+                        m.upstream_errors.load(Ordering::Relaxed),
+                        m.conns_rejected.load(Ordering::Relaxed),
+                        m.upstream_fallbacks.load(Ordering::Relaxed),
+                    ),
+                    None => (0, 0, 0, 0, 0, 0, 0, 0, 0),
+                };
+                let d_in = b_in.saturating_sub(prev_in);
+                let d_out = b_out.saturating_sub(prev_out);
+                prev_in = b_in;
+                prev_out = b_out;
+                ev.metric("stats.tick", || {
+                    serde_json::json!({
+                        "interval_secs": secs,
+                        "active_conns": active,
+                        "ws_conns": ws,
+                        "conns_total": total,
+                        "ws_total": ws_total,
+                        "bytes_in": d_in,
+                        "bytes_out": d_out,
+                        "bytes_in_per_s": d_in / secs,
+                        "bytes_out_per_s": d_out / secs,
+                        "upstream_errors": errs,
+                        "upstream_fallbacks": fb,
+                        "conns_rejected": rej,
+                    })
+                });
+            }
+        });
+    }
+
     let has_endpoint = !tunnel_handles.is_empty();
 
     let direct_policy = {
@@ -419,6 +486,177 @@ async fn main() -> anyhow::Result<()> {
         ev.shutdown();
         tracing::info!("shutting down");
     }
+    Ok(())
+}
+
+/// 极简 URL 解码（只处理 %XX 与 +），够 token 用，不引入新依赖。
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let h = (b[i + 1] as char).to_digit(16);
+                let l = (b[i + 2] as char).to_digit(16);
+                match (h, l) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// `/events` 事件流：WS 升级 + 订阅名额 + 单向下发。
+/// 鉴权用 UI 同款 Basic，但要求 admin —— 事件里含客户端 IP、目标主机，属敏感面。
+async fn serve_event_stream(
+    req: Request<hyper::body::Incoming>,
+    state: AppState,
+    cfg: &config::Config,
+    users: &std::collections::HashMap<String, model::User>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    let sc = &cfg.events.stream;
+    // 浏览器没法给 WS 带 Authorization，所以额外支持 ?token=user:pass
+    let auth_owned = match req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(h) => Some(h.to_string()),
+        None => req.uri().query().and_then(|q| {
+            let t = q
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("token="))?
+                .to_string();
+            let pair = url_decode(&t);
+            if pair.is_empty() {
+                return None;
+            }
+            use base64::Engine as _;
+            Some(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())
+            ))
+        }),
+    };
+    let auth = auth_owned.as_deref();
+    if !matches!(ui::current_ui_user(auth, users), Some(u) if u.is_admin) {
+        return ws_server::plain_response(
+            hyper::StatusCode::UNAUTHORIZED,
+            "unauthorized: admin basic auth required",
+        );
+    }
+    if !ws_server::is_ws_upgrade(&req) {
+        return ws_server::plain_response(
+            hyper::StatusCode::BAD_REQUEST,
+            "websocket upgrade required",
+        );
+    }
+    let ev = { state.read().await.events.clone() };
+    // 名额先抢：超限直接 429，避免把慢客户端拖进来
+    let Some(slot) = ev.subscribe_slot(sc.max_conns) else {
+        return ws_server::plain_response(
+            hyper::StatusCode::TOO_MANY_REQUESTS,
+            "too many subscribers",
+        );
+    };
+    let Some(rx) = ev.subscribe() else {
+        return ws_server::plain_response(
+            hyper::StatusCode::SERVICE_UNAVAILABLE,
+            "event stream disabled",
+        );
+    };
+    let (resp, ws) = match ws_server::websocket_upgrade(req) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::debug!("event stream upgrade failed: {e:#}");
+            return ws_server::plain_response(hyper::StatusCode::BAD_REQUEST, "upgrade failed");
+        }
+    };
+    let ping_secs = sc.ping_secs.max(5);
+    tokio::spawn(async move {
+        let _slot = slot; // 任务结束（含 panic）自动归还名额
+        if let Err(e) = pump_event_stream(ws, rx, ping_secs).await {
+            tracing::debug!("event stream closed: {e:#}");
+        }
+    });
+    resp.map(|b| b.boxed())
+}
+
+/// 把广播频道泵到一条 WS 连接上。慢客户端只会收到 lagged 提示，不会反压主进程。
+async fn pump_event_stream(
+    ws: hyper_tungstenite::HyperWebsocket,
+    mut rx: tokio::sync::broadcast::Receiver<std::sync::Arc<str>>,
+    ping_secs: u64,
+) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use hyper_tungstenite::tungstenite::Message;
+
+    let mut ws = ws.await?;
+    // 首帧 hello：适配器可用它自检 schema 版本与节点身份
+    let hello = serde_json::json!({
+        "v": 1,
+        "ts": events::now_ms(),
+        "node": node_name(),
+        "ver": env!("CARGO_PKG_VERSION"),
+        "type": "hello",
+        "event": "stream.open",
+        "data": {
+            "schema": 1,
+            "events": ["service.start", "service.stop", "config.reload",
+                       "tunnel.up", "tunnel.fail", "stats.tick"],
+        },
+    });
+    ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
+        .await?;
+
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(ping_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            r = rx.recv() => match r {
+                Ok(msg) => ws.send(Message::Text(msg.as_ref().into())).await?,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    let m = serde_json::json!({
+                        "v": 1,
+                        "ts": events::now_ms(),
+                        "node": node_name(),
+                        "ver": env!("CARGO_PKG_VERSION"),
+                        "type": "lagged",
+                        "event": "stream.lagged",
+                        "data": { "dropped": n },
+                    });
+                    ws.send(Message::Text(serde_json::to_string(&m)?.into())).await?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = ticker.tick() => {
+                ws.send(Message::Ping(Default::default())).await?;
+            }
+            inc = ws.next() => match inc {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => return Err(e.into()),
+                _ => {}
+            },
+        }
+    }
+    let _ = ws.close(None).await;
     Ok(())
 }
 
@@ -719,6 +957,14 @@ async fn route_http(
                 )));
             }
         }
+    // 实时事件流：唯一职责是把事件广播出去，告警判断交给外部订阅方。
+    if cfg.events.stream.enable
+        && req.uri().authority().is_none()
+        && path == cfg.events.stream.path
+    {
+        return Ok(serve_event_stream(req, state, &cfg, &users).await);
+    }
+
         if cfg.proxy_server.metrics_enable && cfg.proxy_server.prometheus_enable {
             let mp = cfg.proxy_server.metrics_path.as_deref().unwrap_or("/metrics");
             if path == mp {
@@ -868,6 +1114,9 @@ async fn route_http(
                 Ok((resp, on_upgrade)) => {
                     let host = host.clone();
                     tokio::spawn(async move {
+                        if let Some(m) = metrics() {
+                            m.on_ws_open();
+                        }
                         let upgraded = match on_upgrade.await {
                             Ok(u) => u,
                             Err(e) => {
@@ -890,6 +1139,9 @@ async fn route_http(
                         .await
                         {
                             Ok(()) => {
+                                if let Some(m) = metrics() {
+                                    m.on_ws_close();
+                                }
                                 if let Some(g) = ws_guard {
                                     g.finish(crate::events::Reason::Normal, 0, 0);
                                 }
@@ -916,7 +1168,7 @@ async fn route_http(
     }
 
     if let Some(ui_cfg) = ui_cfg {
-        if path.starts_with(&ui_cfg.path) {
+        if req.uri().authority().is_none() && path.starts_with(&ui_cfg.path) {
             match ui::handle_ui(req, state, &cfg, rules.as_ref(), &users, dns.as_deref(), &stats).await
             {
                 Ok(r) => return Ok(r),
@@ -1209,6 +1461,10 @@ pub(crate) async fn apply_runtime_config(
         events
     };
     events.reconfigure(&merged.events);
+    events.system(
+        "配置加载",
+        &format!("规则 {} 条已生效", merged.proxy_server.rules.len()),
+    );
     Ok(())
 }
 
@@ -1255,6 +1511,7 @@ fn spawn_signal_tasks(state: AppState) {
             }
             tracing::info!("shutdown signal received");
             let ev = { st2.read().await.events.clone() };
+            ev.system("停止", "shutdown signal received");
             ev.shutdown();
             std::process::exit(0);
         });
@@ -1266,6 +1523,7 @@ fn spawn_signal_tasks(state: AppState) {
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 let ev = { st.read().await.events.clone() };
+                ev.system("停止", "ctrl_c");
                 ev.shutdown();
                 std::process::exit(0);
             }

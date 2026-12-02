@@ -6,12 +6,15 @@
 //! - 写盘在独立 OS 线程，批量事务写 SQLite，WAL + synchronous=NORMAL。
 //! - 任何磁盘/DB 错误都 fail-open：代理主路径不受影响。
 //! - 断开事件由 `ConnGuard::drop` 兜底，不会因为提前 return 丢行。
+//! - 实时流（events.stream）与本文件共用同一出口：`publish_to` 是唯一发送点，
+//!   `receiver_count()==0` 时直接丢弃，不序列化、不分配、不回放。
 
 use crate::config::{ClientEventsConfig, EventsConfig, SystemEventsConfig};
 use rusqlite::{params, Connection};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use tokio::sync::broadcast;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -87,7 +90,7 @@ impl Reason {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -171,13 +174,75 @@ pub struct Events {
     seq: AtomicU64,
     dropped: AtomicU64,
     stopped: Arc<AtomicBool>,
+    /// 实时广播出口。唯一的 `send` 在 `emit_event`；没有订阅者时整条链零成本。
+    stream: Option<broadcast::Sender<Arc<str>>>,
+    stream_subs: Arc<AtomicUsize>,
+    /// 事件同时打 tracing（target=pxy.event）
+    stream_log: bool,
+}
+
+/// 事件流订阅名额守卫：Drop 时归还计数，保证异常退出也不会漏减。
+pub struct StreamSlot {
+    subs: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.subs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 统一事件出口。**先判定是否需要产出，再序列化**：
+/// - 无订阅者且未开事件日志 → 直接返回，零分配；
+/// - 需要时只序列化一次，日志与广播共用同一份 JSON。
+fn emit_event(
+    tx: Option<&broadcast::Sender<Arc<str>>>,
+    log_on: bool,
+    kind: &str,
+    event: &str,
+    build: impl FnOnce() -> serde_json::Value,
+) {
+    let want_stream = tx.map_or(false, |t| t.receiver_count() > 0);
+    // 日志侧也要先判级别：level=warn 时 info 被过滤，就不该白做一次序列化
+    let want_log = log_on && tracing::enabled!(target: "pxy.event", tracing::Level::INFO);
+    if !want_stream && !want_log {
+        return;
+    }
+    let env = serde_json::json!({
+        "v": 1,
+        "ts": now_ms(),
+        "node": crate::node_name(),
+        "ver": env!("CARGO_PKG_VERSION"),
+        "type": kind,
+        "event": event,
+        "data": build(),
+    });
+    let Ok(text) = serde_json::to_string(&env) else {
+        return;
+    };
+    if want_log {
+        tracing::info!(target: "pxy.event", "{text}");
+    }
+    if want_stream {
+        if let Some(t) = tx {
+            let _ = t.send(Arc::from(text));
+        }
+    }
 }
 
 impl Events {
     /// 启动写线程。`client.enable=false` 时不创建 channel（热路径零成本）。
     pub fn start(cfg: &EventsConfig) -> Arc<Events> {
         let boot_id = now_ms() / 1000;
-        let any_enabled = cfg.client.enable || cfg.system.enable;
+        let any_enabled = cfg.client.enable || cfg.system.enable || cfg.stream.enable;
+        // stream 独立于落盘开关：只开流不落库是合法配置
+        let stream = if cfg.stream.enable {
+            let (tx, rx) = broadcast::channel::<Arc<str>>(cfg.stream.queue.max(16));
+            drop(rx); // 不留内部订阅者，receiver_count() 才等于真实客户端数
+            Some(tx)
+        } else {
+            None
+        };
         let mut tx = None;
         let stopped = Arc::new(AtomicBool::new(false));
 
@@ -209,6 +274,9 @@ impl Events {
             seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             stopped,
+            stream,
+            stream_subs: Arc::new(AtomicUsize::new(0)),
+            stream_log: cfg.stream.log,
         });
         ev.system(
             "启动",
@@ -259,7 +327,7 @@ pub fn boot_id(&self) -> i64 {
                 system: cfg.system.clone(),
             }));
         }
-        self.system(
+        self.system_db_only(
             "配置加载",
             &format!("client_events {}→{}", prev_client, cfg.client.enable),
         );
@@ -267,6 +335,21 @@ pub fn boot_id(&self) -> i64 {
 
     /// 记录系统事件（量小，直接入队；队列满就丢）。
     pub fn system(&self, event: &str, detail: &str) {
+        self.system_db_only(event, detail);
+        // 生命周期/配置类事件给外部一个稳定的英文 code，中文仍留在 SQLite 里给人看
+        let code = match event {
+            "启动" => "service.start",
+            "停止" => "service.stop",
+            "配置加载" => "config.reload",
+            _ => "system",
+        };
+        emit_event(self.stream.as_ref(), self.stream_log, "system", code, || {
+            serde_json::json!({ "detail": detail, "label": event })
+        });
+    }
+
+    /// 只写审计库、不对外广播（事件开关自身的重配属于内部噪声）。
+    fn system_db_only(&self, event: &str, detail: &str) {
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(Msg::System {
                 ts_ms: now_ms(),
@@ -274,6 +357,41 @@ pub fn boot_id(&self) -> i64 {
                 detail: detail.to_string(),
             });
         }
+    }
+
+    /// 只走事件流/日志、不落 SQLite 的状态事件（隧道绑定、指标快照等）。
+    pub fn note(&self, event: &str, build: impl FnOnce() -> serde_json::Value) {
+        emit_event(self.stream.as_ref(), self.stream_log, "state", event, build);
+    }
+
+    /// 定期指标快照：吞吐曲线数据源，下游不必自己轮询。
+    pub fn metric(&self, event: &str, build: impl FnOnce() -> serde_json::Value) {
+        emit_event(self.stream.as_ref(), self.stream_log, "metric", event, build);
+    }
+
+    /// 事件流订阅：返回 None 表示流未开启。
+    pub fn subscribe(&self) -> Option<broadcast::Receiver<Arc<str>>> {
+        self.stream.as_ref().map(|tx| tx.subscribe())
+    }
+
+    /// 抢一个订阅名额（`max` 为上限）。超限返回 None，调用方回 429。
+    pub fn subscribe_slot(&self, max: usize) -> Option<StreamSlot> {
+        if self.stream.is_none() {
+            return None;
+        }
+        let n = self.stream_subs.fetch_add(1, Ordering::AcqRel);
+        if n >= max.max(1) {
+            self.stream_subs.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(StreamSlot {
+            subs: Arc::clone(&self.stream_subs),
+        })
+    }
+
+    /// 当前在线订阅数（给 /healthz 或运维看）。
+    pub fn stream_subscribers(&self) -> usize {
+        self.stream_subs.load(Ordering::Relaxed)
     }
 
     /// 建连事件构造入口。关闭时返回 None —— 调用方用 `if let Some(g)` 即可，不产生任何分配。
@@ -288,6 +406,7 @@ pub fn boot_id(&self) -> i64 {
         target_host: &str,
         target_port: u16,
     ) -> Option<ConnGuard> {
+        // 连接明细只落 SQLite（日志页/审计用），不占事件流通道。
         let enabled = self.client_enabled.load(Ordering::Relaxed);
         if !enabled {
             return None;
@@ -377,10 +496,10 @@ impl ConnGuard {
             return;
         }
         self.finished = true;
-        let (Some(sink), Some(meta)) = (self.sink.take(), self.meta.take()) else {
-            return;
-        };
+        let (sink, meta) = (self.sink.take(), self.meta.take());
+        let Some(meta) = meta else { return };
         let duration_ms = meta.started_at.elapsed().as_millis() as u64;
+        let Some(sink) = sink else { return };
         let ev = Ev {
             meta,
             event: EV_DISCONNECT,

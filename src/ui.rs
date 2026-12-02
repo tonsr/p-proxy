@@ -480,6 +480,33 @@ pub async fn handle_ui(
     if path == "/ui/api/stats" {
         return Ok(json_resp(stats_json(stats).await));
     }
+    if path == "/ui/api/tunnels" {
+        // 隧道运行态快照：配置里的隧道未必都跑起来了（端口被占用、规则不存在等）
+        let g = state.read().await;
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for (k, h) in g.tunnels.iter() {
+            let st = h
+                .status
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or(crate::TunnelStatus::Listening);
+            let (status, error) = match st {
+                crate::TunnelStatus::Listening => ("listening", String::new()),
+                crate::TunnelStatus::Failed(e) => ("error", e),
+            };
+            out.push(serde_json::json!({
+                "key": k,
+                "rule": h.spec.rule_name,
+                "name": h.spec.key.rsplit('|').next().unwrap_or(""),
+                "bind": h.spec.bind_addr.to_string(),
+                "target": format!("{}:{}", h.spec.target_host, h.spec.target_port),
+                "status": status,
+                "error": error,
+            }));
+        }
+        let body = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
+        return Ok(json_resp(body));
+    }
     if path == "/ui/api/config" {
         if req.method() == Method::POST {
             let body = req.collect().await?.to_bytes();

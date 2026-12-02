@@ -7,6 +7,8 @@ const UI_ROOT = (function () {
   return p.replace(/\/(config|stats|logs|rules|users|dns)$/, '');
 })();
 
+let tunnelStatus = {};
+
 async function api(sub, opts) {
   const r = await fetch(UI_ROOT + '/' + sub, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts || {}));
   if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -695,33 +697,109 @@ function initConfig() {
     return h + '</tbody></table></div>';
   }
 
+  /* ---- 隧道：卡片列表 ---- */
+
+  function hostOf(addr) {
+    const s = String(addr || '').trim();
+    if (s.charAt(0) === '[') { const i = s.indexOf(']'); return i > 0 ? s.slice(1, i) : s; }
+    const i = s.lastIndexOf(':');
+    return i > 0 ? s.slice(0, i) : s;
+  }
+
+  function ipToInt(ip) {
+    const p = String(ip).split('.');
+    if (p.length !== 4) return null;
+    let n = 0;
+    for (let i = 0; i < 4; i++) {
+      const v = Number(p[i]);
+      if (!(v >= 0 && v <= 255)) return null;
+      n = n * 256 + v;
+    }
+    return n;
+  }
+
+  function cidrHit(cidr, ip) {
+    const parts = String(cidr).split('/');
+    const base = ipToInt(parts[0]), tgt = ipToInt(ip);
+    if (base == null || tgt == null) return false;
+    const bits = Number(parts[1]);
+    if (!(bits >= 0 && bits <= 32)) return false;
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return ((base & mask) >>> 0) === ((tgt & mask) >>> 0);
+  }
+
+  function domainCovers(list, host) {
+    const low = String(host || '').toLowerCase();
+    return (list || []).some(function (d) {
+      const dd = String(d).trim().toLowerCase();
+      if (!dd) return false;
+      if (dd === low || dd === '*' + low) return true;
+      if (dd.indexOf('*.') === 0) return low === dd.slice(2) || low.endsWith(dd.slice(1));
+      if (dd.indexOf('/') > 0) return cidrHit(dd, low);
+      return false;
+    });
+  }
+
+  function nextLocalPort() {
+    const used = {};
+    (rulesState.items || []).forEach(function (it) {
+      (it.tunnels || []).forEach(function (t) {
+        const m = String(t.bind_address || '').match(/:(\d+)\s*$/);
+        if (m) used[Number(m[1])] = 1;
+      });
+    });
+    for (let p = 20000; p < 20100; p++) if (!used[p]) return '127.0.0.1:' + p;
+    return '127.0.0.1:20200';
+  }
+
+  function autoTunnelName(addr, rule, skipIdx) {
+    const h = hostOf(addr).replace(/[^0-9A-Za-z]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'tunnel';
+    const p = (String(addr).match(/:(\d+)\s*$/) || [])[1] || '';
+    const base = (h + (p ? '-' + p : '')).slice(0, 40);
+    const used = {};
+    (rule.tunnels || []).forEach(function (x, i) { if (i !== skipIdx) used[String(x.tunnel_name || '')] = 1; });
+    let n = base, k = 2;
+    while (used[n]) n = base + '-' + (k++);
+    return n;
+  }
+
   function tunnelsTable() {
     const rows = [];
     (rulesState.items || []).forEach(function (it, ri) {
       (it.tunnels || []).forEach(function (t, ti) { rows.push({ it: it, ri: ri, ti: ti, t: t }); });
     });
-    let h = '<div class="tblwrap"><div class="tbl-head"><span>共 <b>' + rows.length +
-      '</b> 条隧道</span><button type="button" class="btn-mini" data-act="tw-new">+ 新增隧道</button></div>';
-    if (!rows.length) {
-      return h + '<div class="tbl-empty">暂无隧道。新增后在本机 bind_address 上监听，访问该端口即经所属规则的上游转发到远端 target。</div></div>';
-    }
-    h += '<table class="tbl"><thead><tr><th>隧道标识</th><th>所属规则</th><th>本地监听</th>' +
-      '<th>远端目标</th><th class="c-act"></th></tr></thead><tbody>';
+    let h = '<div class="twgrid-head"><span>共 <b>' + rows.length +
+      '</b> 条隧道</span><em>本机端口 → 所属上游 → 远端服务</em></div><div class="twgrid">';
     rows.forEach(function (r) {
-      const legacy = r.t.type && r.t.type !== 'tcp';
-      h += '<tr>' +
-        '<td class="c-name">' + esc(r.t.tunnel_name || '（未命名）') +
-          (legacy ? ' <span class="tw-legacy">旧 WebSSH</span>' : '') +
-          (r.t.name && r.t.name !== r.t.tunnel_name ? ' <em class="dim">' + esc(r.t.name) + '</em>' : '') + '</td>' +
-        '<td>' + esc(r.it.name || '—') + '</td>' +
-        '<td class="mono">' + (r.t.bind_address ? esc(r.t.bind_address) : '<span class="warn-t">未填</span>') + '</td>' +
-        '<td class="mono">' + esc(r.t.target || '—') + '</td>' +
-        '<td class="c-act">' +
+      const tkey = (r.it.name || '') + '|' + (r.t.tunnel_name || '');
+      const st = tunnelStatus[tkey];
+      let cls = 'idle', text = '未运行', tip = '后端未运行该隧道（保存后才会启动）';
+      if (!r.t.bind_address) {
+        cls = 'idle'; text = '未配置'; tip = '没有填写本地监听地址';
+      } else if (st && st.status === 'listening') {
+        cls = 'ok'; text = '监听中'; tip = st.bind + ' → ' + st.target;
+      } else if (st && st.status === 'error') {
+        cls = 'err'; text = '绑定失败'; tip = st.error || '端口绑定失败';
+      }
+      const kind = upstreamKind(r.it.target);
+      h += '<div class="twcard' + (cls === 'err' ? ' is-err' : '') + '">' +
+        '<div class="twc-h"><span class="twc-name" title="' + esc(r.t.tunnel_name || '') + '">' +
+          esc(r.t.tunnel_name || '（未命名）') + '</span>' +
+          '<span class="twc-lamp ' + cls + '" title="' + esc(tip) + '"><i></i>' + text + '</span></div>' +
+        '<div class="twc-rows">' +
+          '<div class="twc-r"><span>上游</span><b>' + esc(r.it.name || '—') + '</b>' +
+            '<em class="kbadge ' + kind.cls + '">' + kind.label + '</em></div>' +
+          '<div class="twc-r"><span>本地</span><code>' + esc(r.t.bind_address || '未配置') + '</code></div>' +
+          '<div class="twc-r"><span>目标</span><code>' + esc(r.t.target || '—') + '</code></div>' +
+        '</div>' +
+        (cls === 'err' && st && st.error ? '<div class="twc-err" title="' + esc(st.error) + '">' + esc(st.error) + '</div>' : '') +
+        '<div class="twc-a">' +
           '<button type="button" class="btn-mini" data-act="tw-edit" data-ri="' + r.ri + '" data-ti="' + r.ti + '">编辑</button>' +
           '<button type="button" class="btn-mini danger" data-act="tw-del" data-ri="' + r.ri + '" data-ti="' + r.ti + '">删除</button>' +
-        '</td></tr>';
+        '</div></div>';
     });
-    return h + '</tbody></table></div>';
+    h += '<button type="button" class="twcard twc-add" data-act="tw-new"><span>＋</span>新建隧道</button>';
+    return h + '</div>';
   }
 
   /* ---- 弹窗 ---- */
@@ -843,36 +921,36 @@ function initConfig() {
   function openTunnelModal(ri, ti) {
     const items = rulesState.items || [];
     if (!items.length) {
-      setMsg('请先新增一条规则，隧道必须挂在规则下', false);
+      setMsg('请先新增一条上游代理规则，隧道必须挂在规则下', false);
       return;
     }
     ensureModal();
     const isNew = ri < 0;
     const ruleIdx = isNew ? 0 : ri;
     const t = isNew
-      ? { tunnel_name: '', name: '', target: '', bind_address: '', type: 'tcp' }
+      ? { tunnel_name: '', name: '', target: '', bind_address: nextLocalPort() }
       : items[ruleIdx].tunnels[ti];
     modalCtx = { type: 'tw', ri: ruleIdx, ti: ti, isNew: isNew };
-    document.getElementById('mTitle').textContent = isNew ? '新增端口隧道' : '编辑端口隧道';
+    document.getElementById('mTitle').textContent = isNew ? '新建隧道' : '编辑隧道';
     document.getElementById('mMsg').textContent = '';
     let opts = '';
     items.forEach(function (x, i) {
+      const kd = upstreamKind(x.target);
       opts += '<option value="' + i + '"' + (i === ruleIdx ? ' selected' : '') + '>' +
-        esc(x.name || ('规则 #' + (i + 1))) + '</option>';
+        esc(x.name || ('规则 #' + (i + 1))) + ' · ' + kd.label + '</option>';
     });
     document.getElementById('mBody').innerHTML =
-      '<label class="mf"><span>所属规则</span><select id="mRule"' + (isNew ? '' : ' disabled') + '>' + opts + '</select></label>' +
-      '<label class="mf"><span>隧道标识 tunnel_name<em>规则内唯一</em></span>' +
-        '<input id="mTwName" class="mono" value="' + esc(t.tunnel_name || '') + '" placeholder="home-db"></label>' +
-      '<label class="mf"><span>显示名</span>' +
-        '<input id="mTwLabel" class="mono" value="' + esc(t.name || '') + '" placeholder="列表里展示的名字"></label>' +
-      '<label class="mf"><span>本地监听地址 bind_address<em>必填，如 127.0.0.1:15432</em></span>' +
-        '<input id="mTwBind" class="mono" value="' + esc(t.bind_address || '') + '" placeholder="127.0.0.1:15432"></label>' +
-      '<label class="mf"><span>远端目标 target<em>host:port，经所属规则的上游转发</em></span>' +
+      '<label class="mf"><span>上游代理<em>经哪条规则的上游转发</em></span><select id="mRule"' +
+        (isNew ? '' : ' disabled') + '>' + opts + '</select></label>' +
+      '<label class="mf"><span>目标地址 target<em>远程服务的 host:port，如 10.0.0.6:5432</em></span>' +
         '<input id="mTwTarget" class="mono" value="' + esc(t.target || '') + '" placeholder="10.0.0.6:5432"></label>' +
-      '<p class="m-tip">绑定 0.0.0.0 会把端口暴露给局域网，等于绕过代理鉴权，只在确有需要时用。</p>';
+      '<label class="mf"><span>本地端口 bind_address<em>本机连这个地址就转发到目标</em></span>' +
+        '<input id="mTwBind" class="mono" value="' + esc(t.bind_address || '') + '" placeholder="127.0.0.1:15432"></label>' +
+      '<label class="mf"><span>隧道标识 tunnel_name<em>留空按目标自动生成</em></span>' +
+        '<input id="mTwName" class="mono" value="' + esc(t.tunnel_name || '') + '" placeholder="自动"></label>' +
+      '<p class="m-tip">保存时会自动把目标主机补进该上游的匹配域（已覆盖则不重复）。绑定 0.0.0.0 会把端口暴露到局域网。</p>';
     document.getElementById('pxyModal').hidden = false;
-    setTimeout(function () { const n = document.getElementById('mTwName'); if (n) n.focus(); }, 40);
+    setTimeout(function () { const n = document.getElementById('mTwTarget'); if (n) n.focus(); }, 40);
   }
 
   function commitTunnel() {
@@ -880,34 +958,45 @@ function initConfig() {
     const isNew = modalCtx.isNew;
     const ri = isNew ? Number(document.getElementById('mRule').value || 0) : modalCtx.ri;
     const rule = items[ri];
-    if (!rule) return mErr('所属规则不存在');
-    const tn = (document.getElementById('mTwName').value || '').trim();
-    const lb = (document.getElementById('mTwLabel').value || '').trim();
-    const ba = (document.getElementById('mTwBind').value || '').trim();
+    if (!rule) return mErr('所属上游代理不存在');
     const tg = (document.getElementById('mTwTarget').value || '').trim();
-    if (!tn) return mErr('隧道标识不能为空');
+    const ba = (document.getElementById('mTwBind').value || '').trim();
+    if (!tg) return mErr('目标地址不能为空');
+    if (!/^[^\s:]+:\d+$/.test(tg)) return mErr('目标地址需形如 10.0.0.6:5432');
     if (!ba) return mErr('本地监听地址必填');
     if (!/^[^\s:]+:\d+$/.test(ba)) return mErr('本地监听地址需形如 127.0.0.1:15432');
-    if (!tg) return mErr('远端目标不能为空');
     rule.tunnels = rule.tunnels || [];
+    const keep = isNew ? null : rule.tunnels[modalCtx.ti];
+    const tn = (document.getElementById('mTwName').value || '').trim() ||
+      autoTunnelName(tg, rule, isNew ? -1 : modalCtx.ti);
     const dup = rule.tunnels.some(function (x, i) {
       return (isNew || i !== modalCtx.ti) && String(x.tunnel_name || '').trim() === tn;
     });
-    if (dup) return mErr('该规则下隧道标识重复：' + tn);
+    if (dup) return mErr('该代理下隧道标识重复：' + tn);
     if (isNew) {
-      rule.tunnels.push({ tunnel_name: tn, name: lb || tn, target: tg, bind_address: ba, type: 'tcp' });
+      rule.tunnels.push({ tunnel_name: tn, name: tn, target: tg, bind_address: ba, type: 'tcp' });
     } else {
-      const obj = rule.tunnels[modalCtx.ti];
-      obj.tunnel_name = tn;
-      obj.name = lb || tn;
-      obj.target = tg;
-      obj.bind_address = ba;
-      obj.type = 'tcp';
+      keep.tunnel_name = tn;
+      keep.name = keep.name || tn;
+      keep.target = tg;
+      keep.bind_address = ba;
+      keep.type = 'tcp';
+    }
+    // 目标主机必须在所属上游的匹配域内，否则请求会被上游拒掉：自动补一条（去重）
+    const host = hostOf(tg);
+    let added = '';
+    const doms = splitDomains(rule.domains);
+    if (host && !domainCovers(doms, host)) {
+      doms.push(host);
+      rule.domains = doms.join(',');
+      added = host;
     }
     rule.dirty = true;
     closeModal();
     syncRules();
     renderForm();
+    if (added) setMsg('已把 ' + added + ' 补进「' + rule.name + '」的匹配域，正在保存…', true);
+    saveZone('upstream');
   }
 
   function onRuleClick(e) {
@@ -1031,6 +1120,11 @@ function initConfig() {
       const d = await api('api/config');
       yamlText = d.yaml || '';
       ta.value = yamlText;
+      try {
+        const ts = await api('api/tunnels');
+        tunnelStatus = {};
+        (Array.isArray(ts) ? ts : []).forEach(function (x) { tunnelStatus[x.key] = x; });
+      } catch (e) { tunnelStatus = {}; }
       renderForm();
       markDirty(false);
       setMsg('', true);
@@ -1051,7 +1145,7 @@ function initConfig() {
   async function saveZone(id, btn) {
     const z = ZONES.find(function (x) { return x.id === id; });
     if (!z) return;
-    btn.disabled = true;
+    if (btn) btn.disabled = true;
     zoneTip(id, '校验中…', '');
     try {
       const d = await api('api/config', {
@@ -1078,7 +1172,7 @@ function initConfig() {
     } catch (e) {
       zoneTip(id, '保存失败：' + e.message, 'err');
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 

@@ -109,12 +109,22 @@ impl TunnelSpec {
     }
 }
 
-/// 运行中的隧道：规格 + 监听任务句柄。句柄 abort 即停止监听并释放端口。
-/// 句柄用 Arc 包一层，便于随 AppStateInner 一起 Clone。
+/// 隧道运行状态：用于 UI 状态灯。绑定失败不阻塞启动，只把原因记在这里。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TunnelStatus {
+    /// 已绑定成功，正在监听
+    Listening,
+    /// 绑定失败或监听任务异常退出，附原因
+    Failed(String),
+}
+
+/// 运行中的隧道：规格 + 状态 + 监听任务句柄。
 #[derive(Clone)]
 pub(crate) struct TunnelHandle {
     pub spec: TunnelSpec,
-    pub handle: std::sync::Arc<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    pub status: std::sync::Arc<std::sync::Mutex<TunnelStatus>>,
+    /// 绑定失败时为 None
+    pub handle: Option<std::sync::Arc<tokio::task::JoinHandle<anyhow::Result<()>>>>,
 }
 
 /// 从配置推导需要运行的隧道集合（跳过缺 bind_address、格式错误、找不到规则的条目）。
@@ -164,25 +174,49 @@ fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpe
     out
 }
 
-/// 同步 bind 后交所有权给监听任务；bind 失败直接报错，便于 UI 保存时立即发现端口冲突。
-fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> anyhow::Result<TunnelHandle> {
-    let std_listener = std::net::TcpListener::bind(spec.bind_addr)
-        .with_context(|| format!("bind {} for tunnel {}", spec.bind_addr, spec.key))?;
-    std_listener.set_nonblocking(true)?;
-    let listener = TcpListener::from_std(std_listener)?;
+/// 启动隧道监听。绑定失败不当作致命错误：记 Failed 状态交给 UI 亮红灯，其余隧道照常工作。
+fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> TunnelHandle {
+    let status = std::sync::Arc::new(std::sync::Mutex::new(TunnelStatus::Listening));
+    let std_listener = match std::net::TcpListener::bind(spec.bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("{e}");
+            tracing::warn!(tunnel = %spec.key, bind = %spec.bind_addr, "tcp tunnel bind failed: {msg}");
+            *status.lock().unwrap() = TunnelStatus::Failed(msg);
+            return TunnelHandle { spec, status, handle: None };
+        }
+    };
+    if let Err(e) = std_listener.set_nonblocking(true) {
+        let msg = format!("{e}");
+        tracing::warn!(tunnel = %spec.key, "tcp tunnel set_nonblocking failed: {msg}");
+        *status.lock().unwrap() = TunnelStatus::Failed(msg);
+        return TunnelHandle { spec, status, handle: None };
+    }
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("{e}");
+            tracing::warn!(tunnel = %spec.key, "tcp tunnel from_std failed: {msg}");
+            *status.lock().unwrap() = TunnelStatus::Failed(msg);
+            return TunnelHandle { spec, status, handle: None };
+        }
+    };
     let bind_addr = spec.bind_addr;
     let rule = spec.rule.clone();
     let (host, port) = (spec.target_host.clone(), spec.target_port);
-    let handle = tokio::spawn(run_tcp_tunnel_listener(
-        listener, bind_addr, rule, host, port, events,
-    ));
-    Ok(TunnelHandle {
-        spec,
-        handle: std::sync::Arc::new(handle),
-    })
+    let key = spec.key.clone();
+    let st = std::sync::Arc::clone(&status);
+    let handle = tokio::spawn(async move {
+        let r = run_tcp_tunnel_listener(listener, bind_addr, rule, host, port, events).await;
+        if let Err(e) = &r {
+            tracing::warn!(tunnel = %key, "tcp tunnel exited: {e:#}");
+            *st.lock().unwrap() = TunnelStatus::Failed(format!("{e:#}"));
+        }
+        r
+    });
+    TunnelHandle { spec, status, handle: Some(std::sync::Arc::new(handle)) }
 }
 
-/// Shared state: UI can replace cfg/users/rules/dns on save; workers read via clone.
 pub(crate) type AppState = Arc<RwLock<AppStateInner>>;
 
 #[tokio::main]
@@ -236,12 +270,8 @@ async fn main() -> anyhow::Result<()> {
         std::collections::HashMap::new();
     for spec in tunnel_specs(&cfg, &rules) {
         let key = spec.key.clone();
-        match spawn_tunnel(spec, Arc::clone(&events)) {
-            Ok(h) => {
-                tunnel_handles.insert(key, h);
-            }
-            Err(e) => tracing::warn!("tcp tunnel {}: {e:#}", key),
-        }
+        let h = spawn_tunnel(spec, Arc::clone(&events));
+        tunnel_handles.insert(key, h);
     }
     let has_endpoint = !tunnel_handles.is_empty();
 
@@ -1121,28 +1151,6 @@ pub(crate) async fn apply_runtime_config(
     let compiled_new = CompiledRules::new(rules);
     let desired_tunnels = tunnel_specs(&merged, &compiled_new);
 
-    // 端口预检：本次要用到、且当前没在监听过的端口先试绑一次。
-    // 冲突直接报错拒绝保存 —— 此时内存与磁盘都还没动，保证配置原子性。
-    {
-        let running: std::collections::HashSet<SocketAddr> = {
-            let g = state.read().await;
-            g.tunnels.values().map(|h| h.spec.bind_addr).collect()
-        };
-        let mut conflicts: Vec<String> = Vec::new();
-        for spec in &desired_tunnels {
-            // 端口已在自管范围内（含"只改 target、端口不变"的情况），交给应用阶段处理
-            if running.contains(&spec.bind_addr) {
-                continue;
-            }
-            match std::net::TcpListener::bind(spec.bind_addr) {
-                Ok(l) => drop(l),
-                Err(e) => conflicts.push(format!("{} → {}: {}", spec.key, spec.bind_addr, e)),
-            }
-        }
-        if !conflicts.is_empty() {
-            anyhow::bail!("端口监听失败，配置未保存：{}", conflicts.join("；"));
-        }
-    }
     let dns = if merged.proxy_server.dns_domains.is_empty() {
         None
     } else {
@@ -1184,7 +1192,9 @@ pub(crate) async fn apply_runtime_config(
             };
             if !keep {
                 if let Some(h) = g.tunnels.remove(&k) {
-                    h.handle.abort();
+                    if let Some(j) = &h.handle {
+                        j.abort();
+                    }
                     tracing::info!(tunnel = %k, "tcp tunnel stopped");
                 }
             }
@@ -1193,12 +1203,8 @@ pub(crate) async fn apply_runtime_config(
             if g.tunnels.contains_key(&k) {
                 continue;
             }
-            match spawn_tunnel(spec, Arc::clone(&events)) {
-                Ok(h) => {
-                    g.tunnels.insert(k, h);
-                }
-                Err(e) => tracing::warn!("tcp tunnel {k}: {e:#}"),
-            }
+            let h = spawn_tunnel(spec, Arc::clone(&events));
+            g.tunnels.insert(k, h);
         }
         events
     };

@@ -676,3 +676,45 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
 
 /* 保存失败可能是多行说明（如端口冲突逐条列出），允许换行不挤按钮 */
 .zone-foot .zone-msg{flex:1;min-width:0;word-break:break-word;line-height:1.55}
+
+/* 隧道运行状态灯 */
+.lamp{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;flex:0 0 auto}
+.lamp.ok{background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.14)}
+.lamp.err{background:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,.14)}
+.lamp.idle{background:#9ca3af;box-shadow:0 0 0 3px rgba(156,163,175,.12)}
+.lamp-msg{color:#b91c1c;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.tbl-tw .c-st{width:118px;white-space:nowrap}
+@media (max-width:720px){
+  .tbl-tw .c-st{width:auto;display:flex;align-items:center;gap:2px;margin-bottom:4px}
+}
+
+/* ── 隧道卡片列表 ── */
+.twgrid-head{padding:0 16px 12px;font-size:12px;color:var(--muted);display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.twgrid-head b{color:var(--text);font-weight:600}
+.twgrid-head em{color:var(--muted2);font-style:normal}
+.twgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(272px,1fr));gap:12px;padding:0 16px 16px}
+.twcard{position:relative;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:13px 14px;display:flex;flex-direction:column;gap:10px;transition:.16s}
+.twcard:hover{border-color:rgba(120,170,255,.34);box-shadow:0 0 0 1px rgba(91,140,255,.14),0 14px 30px -18px rgba(91,140,255,.5)}
+.twcard.is-err{border-color:rgba(239,68,68,.42)}
+.twc-h{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.twc-name{font-weight:600;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twc-lamp{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);white-space:nowrap}
+.twc-lamp i{width:7px;height:7px;border-radius:50%;background:#6b7280;flex:0 0 auto;display:inline-block}
+.twc-lamp.ok{color:#86efac}
+.twc-lamp.ok i{background:var(--ok);box-shadow:0 0 0 3px rgba(34,197,94,.16)}
+.twc-lamp.err{color:#fca5a5}
+.twc-lamp.err i{background:var(--err);box-shadow:0 0 0 3px rgba(239,68,68,.16)}
+.twc-rows{display:flex;flex-direction:column;gap:6px}
+.twc-r{display:flex;align-items:center;gap:8px;font-size:12px;min-width:0}
+.twc-r>span{color:var(--muted2);flex:0 0 30px;width:30px}
+.twc-r>b{color:var(--text);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twc-r>code{font-family:var(--mono);font-size:11.5px;color:#a9c3ef;background:rgba(91,140,255,.08);border-radius:5px;padding:1px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twc-err{font-family:var(--mono);font-size:11px;color:#fca5a5;background:rgba(239,68,68,.08);border-radius:6px;padding:5px 7px;word-break:break-all;max-height:56px;overflow:hidden}
+.twc-a{display:flex;gap:7px;margin-top:auto}
+.twc-add{align-items:center;justify-content:center;border-style:dashed;background:transparent;color:var(--muted);cursor:pointer;font-family:inherit;font-size:12.5px;min-height:104px}
+.twc-add span{font-size:20px;line-height:1;display:block;margin-bottom:5px;color:#7aa2ff}
+.twc-add:hover{color:#cfe0ff;border-color:rgba(120,170,255,.5)}
+@media (max-width:720px){
+  .twgrid{grid-template-columns:1fr;padding:0 12px 14px}
+  .twgrid-head{padding:0 12px 10px}
+}

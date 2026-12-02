@@ -629,7 +629,6 @@ async fn serve_event_stream(
         serde_json::json!({
             "v": 1,
             "ts": events::now_ms(),
-            "boot_id": boot_id,
             "type": "hello",
             "event": "stream.open",
             "data": {

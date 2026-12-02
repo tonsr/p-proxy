@@ -584,7 +584,7 @@ wscat -c "ws://127.0.0.1:1081/events?token=admin%3Aadmin"
 **首帧 hello**：节点身份 + 当前状态快照一次性交底，晚到的订阅者不用等事件就对得上账。
 
 ```json
-{"v":1,"ts":1796176936214,"boot_id":1796176928,"type":"hello","event":"stream.open",
+{"v":1,"ts":1796176936214,"type":"hello","event":"stream.open",
  "data":{"schema":1,"node":"home-gw","ver":"0.4.0","boot_id":1796176928,
          "started_at":1796176928,"uptime_secs":8,
          "events":["service.start","service.stop","config.reload","tunnel.up","tunnel.fail","stats.tick"],
@@ -593,10 +593,10 @@ wscat -c "ws://127.0.0.1:1081/events?token=admin%3Aadmin"
                               "target":"10.0.0.9:17000","status":"listening","error":""}]}}}
 ```
 
-**后续信封**：节点名与版本只在 hello 里给一次，之后每条只带 `boot_id` 用于区分进程代际（重启后通道会断，靠它做前后关联）。
+**后续信封**：只带 `v/ts/type/event/data`。节点名、版本、启动时间、`boot_id` 都在首帧 hello 里给一次，后续消息不重复——重启后通道会断，适配器自己就能感知，不需要每条消息再标一遍身份。
 
 ```json
-{"v":1,"ts":1796175514337,"boot_id":1796176928,"type":"state","event":"tunnel.fail","data":{...}}
+{"v":1,"ts":1796175514337,"type":"state","event":"tunnel.fail","data":{...}}
 ```
 
 **事件类型**

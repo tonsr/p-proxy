@@ -198,7 +198,6 @@ impl Drop for StreamSlot {
 fn emit_event(
     tx: Option<&broadcast::Sender<Arc<str>>>,
     log_on: bool,
-    boot_id: i64,
     kind: &str,
     event: &str,
     build: impl FnOnce() -> serde_json::Value,
@@ -212,7 +211,6 @@ fn emit_event(
     let env = serde_json::json!({
         "v": 1,
         "ts": now_ms(),
-        "boot_id": boot_id,
         "type": kind,
         "event": event,
         "data": build(),
@@ -343,7 +341,7 @@ pub fn boot_id(&self) -> i64 {
             "配置加载" => "config.reload",
             _ => "system",
         };
-        emit_event(self.stream.as_ref(), self.stream_log, self.boot_id, "system", code, || {
+        emit_event(self.stream.as_ref(), self.stream_log, "system", code, || {
             serde_json::json!({ "detail": detail, "label": event })
         });
     }
@@ -361,12 +359,12 @@ pub fn boot_id(&self) -> i64 {
 
     /// 只走事件流/日志、不落 SQLite 的状态事件（隧道绑定、指标快照等）。
     pub fn note(&self, event: &str, build: impl FnOnce() -> serde_json::Value) {
-        emit_event(self.stream.as_ref(), self.stream_log, self.boot_id, "state", event, build);
+        emit_event(self.stream.as_ref(), self.stream_log, "state", event, build);
     }
 
     /// 定期指标快照：吞吐曲线数据源，下游不必自己轮询。
     pub fn metric(&self, event: &str, build: impl FnOnce() -> serde_json::Value) {
-        emit_event(self.stream.as_ref(), self.stream_log, self.boot_id, "metric", event, build);
+        emit_event(self.stream.as_ref(), self.stream_log, "metric", event, build);
     }
 
     /// 事件流订阅：返回 None 表示流未开启。

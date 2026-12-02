@@ -646,6 +646,15 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
 }
 .m-msg{flex:1;min-width:0;font-size:12px}
 .m-msg.err{color:#fca5a5}
+
+/* 弹窗底部：按钮不参与收缩、文字不换行（修复移动端被压成竖排） */
+.m-foot{flex-wrap:wrap}
+.m-foot>button{flex:0 0 auto;white-space:nowrap}
+@media (max-width:720px){
+  .m-msg{flex:1 0 100%}
+  .m-msg:empty{display:none}
+  .m-foot>button:first-of-type{margin-left:auto}
+}
 @media (max-width:720px){
   .tbl .c-dom{display:none}
   .tbl .c-target{max-width:240px}

@@ -245,7 +245,6 @@ pub async fn serve_ws_tunnel_via_rule_or_direct(
         let tcp = TcpStream::connect(&proxy_target)
             .await
             .with_context(|| format!("connect target {proxy_target}"))?;
-        let _ = tcp.set_nodelay(true);
         tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");
         let r = serve_ws_tunnel_with_stream(ws, tcp).await;
         tracing::info!(%client_addr, %proxy_target, "ws tunnel closed");

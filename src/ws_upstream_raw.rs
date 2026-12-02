@@ -90,7 +90,6 @@ pub async fn connect_wss_raw(
     let tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
-    let _ = tcp.set_nodelay(true);
     tracing::info!(addr = %connect_addr, tcp_host = %tcp_connect_host, "wss upstream: tcp connected");
 
     // let sni_name = if tls_sni_hostname.ends_with(".workers.dev") {
@@ -174,7 +173,6 @@ pub async fn connect_ws_raw(
     let mut tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
-    let _ = tcp.set_nodelay(true);
     tracing::info!(addr = %connect_addr, "ws upstream: tcp connected");
 
     let request = build_upgrade_request(
@@ -236,48 +234,25 @@ pub enum WsFrameResult {
 }
 
 /// Write a WebSocket Pong frame with mask_key = 0 (reply to Ping).
-/// 写帧头（可选 mask）：header 与 mask key 一次性写出，避免 4 字节小包触发 Nagle。
-#[inline]
-async fn write_frame_header<W: AsyncWriteExt + Unpin + ?Sized>(
-    w: &mut W,
-    opcode: u8,
-    len: usize,
-    masked: bool,
-) -> io::Result<()> {
-    let mut h = [0u8; 14];
-    let mut n = 0usize;
-    h[n] = 0x80 | opcode;
-    n += 1;
-    let mbit: u8 = if masked { 0x80 } else { 0 };
-    if len < 126 {
-        h[n] = mbit | len as u8;
-        n += 1;
-    } else if len < 65536 {
-        h[n] = mbit | 126;
-        h[n + 1] = (len >> 8) as u8;
-        h[n + 2] = len as u8;
-        n += 3;
-    } else {
-        h[n] = mbit | 127;
-        let l = len as u64;
-        for i in 0..8 {
-            h[n + 1 + i] = (l >> (56 - 8 * i)) as u8;
-        }
-        n += 9;
-    }
-    if masked {
-        h[n..n + 4].copy_from_slice(&MASK_KEY_ZERO);
-        n += 4;
-    }
-    w.write_all(&h[..n]).await
-}
-
 pub async fn write_ws_pong<W: AsyncWriteExt + Unpin + ?Sized>(
     w: &mut W,
     payload: &[u8],
 ) -> io::Result<()> {
-    write_frame_header(w, 0xA, payload.len(), true).await?;
+    let len = payload.len();
+    if len < 126 {
+        w.write_all(&[0x8A, 0x80 | len as u8]).await?;
+    } else if len < 65536 {
+        w.write_all(&[0x8A, 0xFE, (len >> 8) as u8, len as u8]).await?;
+    } else {
+        w.write_all(&[
+            0x8A, 0xFF,
+            (len >> 56) as u8, (len >> 48) as u8, (len >> 40) as u8, (len >> 32) as u8,
+            (len >> 24) as u8, (len >> 16) as u8, (len >> 8) as u8, len as u8,
+        ]).await?;
+    }
+    w.write_all(&MASK_KEY_ZERO).await?;
     w.write_all(payload).await?;
+    w.flush().await?;
     Ok(())
 }
 
@@ -286,8 +261,21 @@ pub async fn write_ws_binary_masked_zero<W: AsyncWriteExt + Unpin + ?Sized>(
     w: &mut W,
     payload: &[u8],
 ) -> io::Result<()> {
-    write_frame_header(w, 0x2, payload.len(), true).await?;
+    let len = payload.len();
+    if len < 126 {
+        w.write_all(&[0x82, 0x80 | len as u8]).await?;
+    } else if len < 65536 {
+        w.write_all(&[0x82, 0xFE, (len >> 8) as u8, len as u8]).await?;
+    } else {
+        w.write_all(&[
+            0x82, 0xFF,
+            (len >> 56) as u8, (len >> 48) as u8, (len >> 40) as u8, (len >> 32) as u8,
+            (len >> 24) as u8, (len >> 16) as u8, (len >> 8) as u8, len as u8,
+        ]).await?;
+    }
+    w.write_all(&MASK_KEY_ZERO).await?;
     w.write_all(payload).await?;
+    w.flush().await?;
     Ok(())
 }
 

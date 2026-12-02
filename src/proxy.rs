@@ -937,7 +937,7 @@ async fn tunnel_ws_proxy_loop(
         let remote_w = std::sync::Arc::clone(&remote_w);
         let up_bytes = std::sync::Arc::clone(&up_bytes);
         async move {
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = [0u8; 16 * 1024];
             loop {
                 let n = cr.read(&mut buf).await?;
                 if n == 0 {

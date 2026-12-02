@@ -653,7 +653,8 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
 @media (max-width:720px){
   .m-msg{flex:1 0 100%}
   .m-msg:empty{display:none}
-  .m-foot>button:first-of-type{margin-left:auto}
+  .m-foot .btn-zone{width:auto}
+  .m-foot>button{flex:1 1 0;min-width:0}
 }
 @media (max-width:720px){
   .tbl .c-dom{display:none}

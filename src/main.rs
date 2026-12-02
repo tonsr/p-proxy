@@ -456,6 +456,7 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let permit = match acquire_conn(&conn_sem, &state, addr) {
                 Some(p) => p,
                 None => {

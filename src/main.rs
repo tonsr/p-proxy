@@ -589,10 +589,73 @@ async fn serve_event_stream(
             return ws_server::plain_response(hyper::StatusCode::BAD_REQUEST, "upgrade failed");
         }
     };
+    // hello：把 node / 版本 / 启动时间 / boot_id / 当前状态一次性交底，
+    // 这样晚到的订阅者不用等事件就能对上账；后续消息只带 boot_id。
+    let boot_id = ev.boot_id();
+    let hello = {
+        let g = state.read().await;
+        let mut tunnels: Vec<serde_json::Value> = Vec::new();
+        for (k, h) in g.tunnels.iter() {
+            let st = h
+                .status
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or(crate::TunnelStatus::Listening);
+            let (status, error) = match st {
+                crate::TunnelStatus::Listening => ("listening", String::new()),
+                crate::TunnelStatus::Failed(e) => ("error", e),
+            };
+            tunnels.push(serde_json::json!({
+                "key": k,
+                "rule": h.spec.rule_name,
+                "bind": h.spec.bind_addr.to_string(),
+                "target": format!("{}:{}", h.spec.target_host, h.spec.target_port),
+                "status": status,
+                "error": error,
+            }));
+        }
+        let (active, ws_conns) = match metrics() {
+            Some(m) => (
+                m.conns_active.load(std::sync::atomic::Ordering::Relaxed),
+                m.ws_active.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            None => (0, 0),
+        };
+        let started_at = metrics().map(|m| m.start_unix()).unwrap_or(0);
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        serde_json::json!({
+            "v": 1,
+            "ts": events::now_ms(),
+            "boot_id": boot_id,
+            "type": "hello",
+            "event": "stream.open",
+            "data": {
+                "schema": 1,
+                "node": node_name(),
+                "ver": env!("CARGO_PKG_VERSION"),
+                "boot_id": boot_id,
+                "started_at": started_at,
+                "uptime_secs": now_s.saturating_sub(started_at),
+                "events": ["service.start", "service.stop", "config.reload",
+                           "tunnel.up", "tunnel.fail", "stats.tick"],
+                "state": {
+                    "rules": cfg.proxy_server.rules.len(),
+                    "tunnels": tunnels,
+                    "active_conns": active,
+                    "ws_conns": ws_conns,
+                    "subscribers": ev.stream_subscribers(),
+                },
+            },
+        })
+        .to_string()
+    };
     let ping_secs = sc.ping_secs.max(5);
     tokio::spawn(async move {
         let _slot = slot; // 任务结束（含 panic）自动归还名额
-        if let Err(e) = pump_event_stream(ws, rx, ping_secs).await {
+        if let Err(e) = pump_event_stream(ws, rx, ping_secs, hello).await {
             tracing::debug!("event stream closed: {e:#}");
         }
     });
@@ -604,30 +667,21 @@ async fn pump_event_stream(
     ws: hyper_tungstenite::HyperWebsocket,
     mut rx: tokio::sync::broadcast::Receiver<std::sync::Arc<str>>,
     ping_secs: u64,
+    hello: String,
 ) -> anyhow::Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use hyper_tungstenite::tungstenite::Message;
 
     let mut ws = ws.await?;
-    // 首帧 hello：适配器可用它自检 schema 版本与节点身份
-    let hello = serde_json::json!({
-        "v": 1,
-        "ts": events::now_ms(),
-        "node": node_name(),
-        "ver": env!("CARGO_PKG_VERSION"),
-        "type": "hello",
-        "event": "stream.open",
-        "data": {
-            "schema": 1,
-            "events": ["service.start", "service.stop", "config.reload",
-                       "tunnel.up", "tunnel.fail", "stats.tick"],
-        },
-    });
-    ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
-        .await?;
+    // 首帧 hello 由调用方预先构造（含节点身份与当前状态快照）
+    ws.send(Message::Text(hello.into())).await?;
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(ping_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 半开连接（NAT 超时、WiFi 掉线）不会自己断开，会白占订阅名额：
+    // 连续 3 个心跳周期没有任何上行帧就直接释放。
+    let idle_limit = std::time::Duration::from_secs(ping_secs.saturating_mul(3).max(15));
+    let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
             r = rx.recv() => match r {
@@ -647,10 +701,18 @@ async fn pump_event_stream(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
             _ = ticker.tick() => {
+                if last_seen.elapsed() > idle_limit {
+                    tracing::debug!("event stream idle timeout, closing");
+                    break;
+                }
                 ws.send(Message::Ping(Default::default())).await?;
             }
             inc = ws.next() => match inc {
                 Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) | Some(Ok(Message::Text(_)))
+                | Some(Ok(Message::Binary(_))) => {
+                    last_seen = tokio::time::Instant::now();
+                }
                 Some(Err(e)) => return Err(e.into()),
                 _ => {}
             },

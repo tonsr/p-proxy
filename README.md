@@ -581,10 +581,22 @@ wscat -c "ws://127.0.0.1:1081/events?token=admin%3Aadmin"
 
 鉴权要求 `is_admin` 用户。连接数由 `events.stream.max_conns` 限制，超出返回 429。
 
-**信封**：每条消息都带节点元信息，便于多节点汇总。
+**首帧 hello**：节点身份 + 当前状态快照一次性交底，晚到的订阅者不用等事件就对得上账。
 
 ```json
-{"v":1,"ts":1796175514337,"node":"home-gw","ver":"0.4.0","type":"state","event":"tunnel.fail","data":{...}}
+{"v":1,"ts":1796176936214,"boot_id":1796176928,"type":"hello","event":"stream.open",
+ "data":{"schema":1,"node":"home-gw","ver":"0.4.0","boot_id":1796176928,
+         "started_at":1796176928,"uptime_secs":8,
+         "events":["service.start","service.stop","config.reload","tunnel.up","tunnel.fail","stats.tick"],
+         "state":{"rules":1,"active_conns":1,"ws_conns":0,"subscribers":1,
+                  "tunnels":[{"key":"outer|snap-test","rule":"outer","bind":"127.0.0.1:20401",
+                              "target":"10.0.0.9:17000","status":"listening","error":""}]}}}
+```
+
+**后续信封**：节点名与版本只在 hello 里给一次，之后每条只带 `boot_id` 用于区分进程代际（重启后通道会断，靠它做前后关联）。
+
+```json
+{"v":1,"ts":1796175514337,"boot_id":1796176928,"type":"state","event":"tunnel.fail","data":{...}}
 ```
 
 **事件类型**
@@ -605,6 +617,7 @@ wscat -c "ws://127.0.0.1:1081/events?token=admin%3Aadmin"
 
 - 无订阅者时不序列化、不分配，事件直接丢弃（不回放、不落盘）
 - 慢客户端只影响它自己：环形缓冲满了丢旧消息并下发 lagged，绝不反压代理主路径
+- 半开连接不会白占名额：连续 3 个心跳周期没有任何上行帧，服务端主动断开
 - 事件同时可打一条 tracing（`target=pxy.event`，`events.stream.log`），日志级别由 `log.level` 控制
 
 ## 降级与可观测性

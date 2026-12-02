@@ -1120,6 +1120,29 @@ pub(crate) async fn apply_runtime_config(
     let rules = parse_rules(&merged.proxy_server.rules)?;
     let compiled_new = CompiledRules::new(rules);
     let desired_tunnels = tunnel_specs(&merged, &compiled_new);
+
+    // 端口预检：本次要用到、且当前没在监听过的端口先试绑一次。
+    // 冲突直接报错拒绝保存 —— 此时内存与磁盘都还没动，保证配置原子性。
+    {
+        let running: std::collections::HashSet<SocketAddr> = {
+            let g = state.read().await;
+            g.tunnels.values().map(|h| h.spec.bind_addr).collect()
+        };
+        let mut conflicts: Vec<String> = Vec::new();
+        for spec in &desired_tunnels {
+            // 端口已在自管范围内（含"只改 target、端口不变"的情况），交给应用阶段处理
+            if running.contains(&spec.bind_addr) {
+                continue;
+            }
+            match std::net::TcpListener::bind(spec.bind_addr) {
+                Ok(l) => drop(l),
+                Err(e) => conflicts.push(format!("{} → {}: {}", spec.key, spec.bind_addr, e)),
+            }
+        }
+        if !conflicts.is_empty() {
+            anyhow::bail!("端口监听失败，配置未保存：{}", conflicts.join("；"));
+        }
+    }
     let dns = if merged.proxy_server.dns_domains.is_empty() {
         None
     } else {

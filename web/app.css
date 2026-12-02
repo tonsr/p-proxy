@@ -673,3 +673,6 @@ code{font-family:var(--mono);font-size:12px;background:rgba(91,140,255,.12);padd
   .tbl .c-dom{display:block}
   .tbl .c-target{display:flex}
 }
+
+/* 保存失败可能是多行说明（如端口冲突逐条列出），允许换行不挤按钮 */
+.zone-foot .zone-msg{flex:1;min-width:0;word-break:break-word;line-height:1.55}

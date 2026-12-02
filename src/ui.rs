@@ -386,6 +386,13 @@ async fn save_config_text(state: &AppState, text: &str) -> Result<bool, String> 
         return Err(format!("校验失败：{e}"));
     }
     let apply = crate::apply_runtime_config(state, &new_cfg, false).await;
+    // 启动期字段：热应用必然拒绝，属预期内，配置照常落盘、等重启生效。
+    // 其余失败（如端口被占用）说明运行态没接受这份配置 —— 直接不落盘，保持磁盘与内存一致。
+    let need_restart = match &apply {
+        Ok(()) => false,
+        Err(e) if e.to_string().contains("启动期配置") => true,
+        Err(e) => return Err(format!("未保存：{e}")),
+    };
     let cfg_path = {
         let g = state.read().await;
         g.config_path.clone()
@@ -396,17 +403,7 @@ async fn save_config_text(state: &AppState, text: &str) -> Result<bool, String> 
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("替换配置文件失败：{e}"));
     }
-    match apply {
-        Ok(()) => Ok(false),
-        Err(e) => {
-            let s = e.to_string();
-            if s.contains("启动期配置") {
-                Ok(true)
-            } else {
-                Err(format!("已写入但热应用失败：{s}"))
-            }
-        }
-    }
+    Ok(need_restart)
 }
 
 pub async fn handle_ui(

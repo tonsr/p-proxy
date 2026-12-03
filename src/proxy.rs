@@ -92,6 +92,16 @@ pub(crate) fn describe_one(target: &UpstreamTarget, host: &str, port: u16) -> St
     }
 }
 
+/// 上游端点的静态标识（不含动态目标），用于指标标签。
+/// WsProxy 用 url_template 原文，`{domain}` 占位保留，避免按目标域无限膨胀。
+pub(crate) fn static_upstream_label(t: &UpstreamTarget) -> String {
+    match t {
+        UpstreamTarget::HttpProxy { host, port } => format!("http://{host}:{port}"),
+        UpstreamTarget::Socks5Proxy { host, port } => format!("socks5://{host}:{port}"),
+        UpstreamTarget::WsProxy { url_template, .. } => url_template.clone(),
+    }
+}
+
 /// 多上游描述：`a -> b`；空列表表示直连。
 pub(crate) fn describe_upstream(
     targets: &[UpstreamTarget],
@@ -592,6 +602,12 @@ async fn handle_connect(
                 Err(anyhow::anyhow!("wss upstream connect timed out"))
             }
         };
+        if let Some(m) = crate::metrics() {
+            match &conn_result {
+                Ok(_) => m.on_upstream_conn(&rule_label, 0, url_template),
+                Err(_) => m.on_upstream_err_at(&rule_label, 0, url_template),
+            }
+        }
         match conn_result {
             Ok((remote_r, remote_w)) => {
                 tokio::spawn(async move {
@@ -766,7 +782,7 @@ pub async fn tunnel_upgraded_stream(
         }
         let desc = describe_one(t, host, port);
         let to = per_target_connect_timeout(t);
-        let conn = match tokio::time::timeout(to, connect_via_one(t, host, port, None)).await {
+        let conn = match tokio::time::timeout(to, connect_via_one(t, host, port, None, rule_name, idx)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 errors.push(format!("#{} {}: {:#}", idx + 1, desc, e));
@@ -1342,7 +1358,7 @@ pub async fn connect_tcp_via_targets(
         let t = &targets[idx];
         let desc = describe_one(t, target_host, target_port);
         let to = per_target_connect_timeout(t);
-        match tokio::time::timeout(to, connect_via_one(t, target_host, target_port, version)).await {
+        match tokio::time::timeout(to, connect_via_one(t, target_host, target_port, version, rule_name, idx)).await {
             Ok(Ok(s)) => {
                 let switched = cursor.on_success(idx);
                 if idx > 0 && switched {
@@ -1381,28 +1397,28 @@ async fn connect_via_one(
     target_host: &str,
     target_port: u16,
     version: Option<&str>,
+    rule: &str,
+    hop: usize,
 ) -> anyhow::Result<TunnelStream> {
-    match target {
+    // 不在分支里用 `?`，保证失败也能落到下面的打点
+    let r: anyhow::Result<TunnelStream> = match target {
         UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
-            let tcp = connect_tcp_via_http_proxy(up_host, *up_port, target_host, target_port).await?;
-            Ok(TunnelStream::Tcp(tcp))
+            connect_tcp_via_http_proxy(up_host, *up_port, target_host, target_port)
+                .await
+                .map(TunnelStream::Tcp)
         }
         UpstreamTarget::Socks5Proxy { host: up_host, port: up_port } => {
-            let tcp = crate::socks5_upstream::connect_via_socks5_with_context(
+            crate::socks5_upstream::connect_via_socks5_with_context(
                 up_host,
                 *up_port,
                 target_host,
                 target_port,
             )
-            .await?;
-            Ok(TunnelStream::Tcp(tcp))
+            .await
+            .map(TunnelStream::Tcp)
         }
-        UpstreamTarget::WsProxy {
-            url_template,
-            headers,
-            wss_ech,
-        } => {
-            let (read, write) = connect_ws_proxy_upstream(
+        UpstreamTarget::WsProxy { url_template, headers, wss_ech } => {
+            connect_ws_proxy_upstream(
                 target_host,
                 target_port,
                 url_template,
@@ -1410,10 +1426,18 @@ async fn connect_via_one(
                 wss_ech.as_ref(),
                 version,
             )
-            .await?;
-            Ok(TunnelStream::Ws(WsTunnelStream { read, write }))
+            .await
+            .map(|(read, write)| TunnelStream::Ws(WsTunnelStream { read, write }))
+        }
+    };
+    if let Some(m) = crate::metrics() {
+        let label = static_upstream_label(target);
+        match &r {
+            Ok(_) => m.on_upstream_conn(rule, hop, &label),
+            Err(_) => m.on_upstream_err_at(rule, hop, &label),
         }
     }
+    r
 }
 
 pub fn ws_proxy_token_ok(req: &Request<Incoming>, expected: &str) -> bool {

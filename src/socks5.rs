@@ -254,8 +254,22 @@ pub async fn handle_socks5(
                 headers,
                 wss_ech,
             } => {
-                tunnel_via_ws_proxy(client, &host, port, url_template, headers, wss_ech.as_ref())
-                    .await?;
+                let r = tunnel_via_ws_proxy(
+                    client,
+                    &host,
+                    port,
+                    url_template,
+                    headers,
+                    wss_ech.as_ref(),
+                )
+                .await;
+                if let Some(m) = crate::metrics() {
+                    match &r {
+                        Ok(_) => m.on_upstream_conn(&rule.name, 0, url_template),
+                        Err(_) => m.on_upstream_err_at(&rule.name, 0, url_template),
+                    }
+                }
+                r?;
                 Ok((0, 0))
             }
         };

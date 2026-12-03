@@ -1,6 +1,21 @@
 //! 轻量指标：纯原子计数，仅在 metrics_enable=true 时累加；热路径无锁无分配。
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 单个上游端点的累计计数。active 需要 guard 维护生命周期，暂不做。
+#[derive(Default, Clone, Copy)]
+pub struct UpstreamStat {
+    pub conns_total: u64,
+    pub errors: u64,
+}
+
+struct UpstreamEntry {
+    rule: String,
+    hop: usize,
+    label: String,
+    stat: UpstreamStat,
+}
 
 pub struct Metrics {
     /// 启动时定死，运行期只读一个 bool，可忽略成本。
@@ -19,6 +34,8 @@ pub struct Metrics {
     pub ws_active: AtomicI64,
     /// WS 连接累计数。
     pub ws_total: AtomicU64,
+    /// 按 (rule, 上游跳数) 拆分的计数。只在建连时加锁，数据面不碰。
+    upstreams: Mutex<Vec<UpstreamEntry>>,
 }
 
 impl Metrics {
@@ -39,6 +56,7 @@ impl Metrics {
             upstream_fallbacks: AtomicU64::new(0),
             ws_active: AtomicI64::new(0),
             ws_total: AtomicU64::new(0),
+            upstreams: Mutex::new(Vec::new()),
         }
     }
 
@@ -114,6 +132,46 @@ impl Metrics {
         self.upstream_fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 上游端点建连成功：按 (rule, hop) 累加。Vec 线性查找——rule/跳数规模极小，缓存友好。
+    pub fn on_upstream_conn(&self, rule: &str, hop: usize, label: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.bump_upstream(rule, hop, label, false);
+    }
+
+    /// 上游端点建连失败（含超时）。
+    pub fn on_upstream_err_at(&self, rule: &str, hop: usize, label: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.bump_upstream(rule, hop, label, true);
+    }
+
+    fn bump_upstream(&self, rule: &str, hop: usize, label: &str, err: bool) {
+        let mut v = match self.upstreams.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let slot = match v.iter_mut().find(|e| e.hop == hop && e.rule == rule) {
+            Some(e) => e,
+            None => {
+                v.push(UpstreamEntry {
+                    rule: rule.to_string(),
+                    hop,
+                    label: label.to_string(),
+                    stat: UpstreamStat::default(),
+                });
+                v.last_mut().unwrap()
+            }
+        };
+        if err {
+            slot.stat.errors += 1;
+        } else {
+            slot.stat.conns_total += 1;
+        }
+    }
+
     #[inline]
     pub fn on_auth_fail(&self) {
         if !self.enabled {
@@ -173,6 +231,27 @@ impl Metrics {
             "pproxy_auth_failures_total{{node=\"{node}\"}} {}\n",
             self.auth_failures.load(Ordering::Relaxed)
         ));
+        // 按规则/上游端点拆分：hop 是降级链里的第几跳（1 起）
+        if let Ok(v) = self.upstreams.lock() {
+            if !v.is_empty() {
+                s.push_str("# HELP pproxy_upstream_conns_total 按 rule/上游端点拆分的成功建连数\n# TYPE pproxy_upstream_conns_total counter\n");
+                s.push_str("# HELP pproxy_upstream_conns_errors_total 按 rule/上游端点拆分的建连失败数\n# TYPE pproxy_upstream_conns_errors_total counter\n");
+                for e in v.iter() {
+                    let rule = e.rule.replace('\\', "").replace('"', "");
+                    let label = e.label.replace('\\', "").replace('"', "'");
+                    s.push_str(&format!(
+                        "pproxy_upstream_conns_total{{node=\"{node}\",rule=\"{rule}\",target=\"{label}\",hop=\"{hop}\"}} {}\n",
+                        e.stat.conns_total,
+                        hop = e.hop + 1
+                    ));
+                    s.push_str(&format!(
+                        "pproxy_upstream_conns_errors_total{{node=\"{node}\",rule=\"{rule}\",target=\"{label}\",hop=\"{hop}\"}} {}\n",
+                        e.stat.errors,
+                        hop = e.hop + 1
+                    ));
+                }
+            }
+        }
         s
     }
 }

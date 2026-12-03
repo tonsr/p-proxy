@@ -225,12 +225,12 @@ pub async fn serve_ws_tunnel_via_rule_or_direct(
     version: Option<String>,
 ) -> anyhow::Result<()> {
     if let Some(rule) = chosen_rule {
-        tracing::info!(%client_addr, %proxy_target, rule = %rule.name, "ws tunnel: connecting via rule");
+        tracing::debug!(%client_addr, %proxy_target, rule = %rule.name, "ws tunnel: connecting via rule");
         let version_ref = version.as_deref();
         let stream = crate::proxy::connect_tcp_via_rule(&rule, &host, port, version_ref)
             .await
             .with_context(|| format!("connect via rule to {proxy_target}"))?;
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected via rule, bridging");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: connected via rule, bridging");
         let r = match stream {
             crate::proxy::TunnelStream::Tcp(tcp) => serve_ws_tunnel_with_stream(ws, tcp).await,
             crate::proxy::TunnelStream::Ws(ws_stream) => {
@@ -238,16 +238,16 @@ pub async fn serve_ws_tunnel_via_rule_or_direct(
                 serve_ws_tunnel_with_ws_upstream(ws, remote_r, remote_w).await
             }
         };
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel (via rule) closed");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel (via rule) closed");
         r
     } else {
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: direct connect to target");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: direct connect to target");
         let tcp = TcpStream::connect(&proxy_target)
             .await
             .with_context(|| format!("connect target {proxy_target}"))?;
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");
         let r = serve_ws_tunnel_with_stream(ws, tcp).await;
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel closed");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel closed");
         r
     }
 }
@@ -265,38 +265,220 @@ pub async fn serve_ws_tunnel_via_rule_or_direct_with_upgraded(
     connect_ip: Option<std::net::IpAddr>,
 ) -> anyhow::Result<()> {
     if let Some(rule) = chosen_rule {
-        tracing::info!(%client_addr, %proxy_target, rule = %rule.name, "ws tunnel: connecting via rule");
+        tracing::debug!(%client_addr, %proxy_target, rule = %rule.name, "ws tunnel: connecting via rule");
         let version_ref = version.as_deref();
         let stream = crate::proxy::connect_tcp_via_rule(&rule, &host, port, version_ref)
             .await
             .with_context(|| format!("connect via rule to {proxy_target}"))?;
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected via rule, bridging");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: connected via rule, bridging");
         let r = match stream {
             crate::proxy::TunnelStream::Tcp(tcp) => {
-                serve_ws_tunnel_with_stream_from_raw(down_stream, tcp).await
+                serve_raw_ws_tunnel_with_tcp(down_stream, tcp).await
             }
             crate::proxy::TunnelStream::Ws(ws_stream) => {
                 let (remote_r, remote_w) = ws_stream.into_inner();
                 if same_protocol_downstream {
-                    tracing::info!(%client_addr, "ws tunnel: same-protocol raw relay");
+                    tracing::debug!(%client_addr, "ws tunnel: same-protocol raw relay");
                     serve_ws_tunnel_raw_relay(down_stream, remote_r, remote_w).await
                 } else {
-                    serve_ws_tunnel_with_ws_upstream_from_raw(down_stream, remote_r, remote_w).await
+                    serve_raw_ws_tunnel_with_ws_upstream(down_stream, remote_r, remote_w).await
                 }
             }
         };
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel (via rule) closed");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel (via rule) closed");
         r
     } else {
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: direct connect to target");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: direct connect to target");
         let tcp = crate::proxy::connect_direct(&host, port, connect_ip)
             .await
             .with_context(|| format!("connect target {proxy_target}"))?;
-        tracing::info!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");
+        tracing::debug!(%client_addr, %proxy_target, "ws tunnel: connected, bridging");
         serve_ws_tunnel_with_stream_from_raw(down_stream, tcp).await
     }
 }
 
+
+/// 从已 upgrade 的原始流读取首帧 CONNECT：`0x01 | ulen(u16 BE) | target`。
+/// 本项目协议里客户端用 mask=0 的 binary 帧发送首帧；读到的是精确一帧，剩余字节留在流中。
+pub async fn read_connect_frame<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+) -> anyhow::Result<String> {
+    use crate::ws_upstream_raw::{read_ws_frame_payload, WsFrameResult};
+    let frame = read_ws_frame_payload(r)
+        .await
+        .context("read CONNECT frame")?
+        .context("connection closed before CONNECT frame")?;
+    let buf = match frame {
+        WsFrameResult::Binary(b) => b,
+        _ => anyhow::bail!("first frame is not a binary CONNECT frame"),
+    };
+    if buf.len() < 3 || buf[0] != 0x01 {
+        anyhow::bail!("invalid CONNECT frame magic");
+    }
+    let ulen = ((buf[1] as usize) << 8) | buf[2] as usize;
+    if ulen == 0 || 3 + ulen > buf.len() {
+        anyhow::bail!("CONNECT frame target length invalid: {ulen}");
+    }
+    let target = std::str::from_utf8(&buf[3..3 + ulen])
+        .context("CONNECT target not utf8")?
+        .to_string();
+    Ok(target)
+}
+
+/// 服务端 raw WS ←→ TCP 目标。二进制帧透传，文本帧做控制，与客户端侧 `bridge_to_ws_upstream` 对称：
+///   `FIN:up`   → 半关闭目标写端（继续读目标直到 EOF）
+///   `FIN:down` → 目标读完，通知下游
+///   `PING`     → 回 `PONG`
+/// 服务端用 mask=0 写帧，与被连的 worker / 对端 pxy 保持同一套裸帧格式。
+pub async fn serve_raw_ws_tunnel_with_tcp(
+    down_stream: TokioIo<hyper::upgrade::Upgraded>,
+    tcp: TcpStream,
+) -> anyhow::Result<()> {
+    use crate::ws_upstream_raw::{
+        read_ws_frame_payload, write_ws_binary_masked_zero, write_ws_pong, write_ws_text,
+        WsFrameResult,
+    };
+
+    let (mut down_r, down_w) = tokio::io::split(down_stream);
+    let down_w = Arc::new(Mutex::new(down_w));
+    let (mut tr, mut tw) = tcp.into_split();
+
+    let dw_up = Arc::clone(&down_w);
+    let up = async move {
+        loop {
+            match read_ws_frame_payload(&mut down_r).await? {
+                None | Some(WsFrameResult::Close) => break,
+                Some(WsFrameResult::Binary(b)) => {
+                    if !b.is_empty() {
+                        tw.write_all(&b).await?;
+                    }
+                }
+                Some(WsFrameResult::Text(t)) => {
+                    if t == b"FIN:up" {
+                        let _ = tw.shutdown().await;
+                    } else if t == b"PING" {
+                        let mut w = dw_up.lock().await;
+                        write_ws_text(&mut *w, b"PONG").await?;
+                    } else if t == b"RST" {
+                        break;
+                    }
+                }
+                Some(WsFrameResult::Ping(p)) => {
+                    let mut w = dw_up.lock().await;
+                    write_ws_pong(&mut *w, &p).await?;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    };
+
+    let dw_dn = Arc::clone(&down_w);
+    let dn = async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = tr.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let mut w = dw_dn.lock().await;
+            write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
+        }
+        // 上游读完：告诉下游别再等
+        let mut w = dw_dn.lock().await;
+        let _ = write_ws_text(&mut *w, b"FIN:down").await;
+        anyhow::Ok(())
+    };
+
+    tokio::select! {
+        r = up => r?,
+        r = dn => r?,
+    }
+    Ok(())
+}
+
+/// 服务端 raw WS ←→ 上游 raw WS（pxy → pxy 链路）。两端都是裸帧，可用同一套控制语义。
+pub async fn serve_raw_ws_tunnel_with_ws_upstream(
+    down_stream: TokioIo<hyper::upgrade::Upgraded>,
+    remote_r: crate::proxy::WsRemoteReader,
+    remote_w: crate::proxy::WsRemoteWriter,
+) -> anyhow::Result<()> {
+    use crate::ws_upstream_raw::{
+        read_ws_frame_payload, write_ws_binary_masked_zero, write_ws_pong, write_ws_text,
+        WsFrameResult,
+    };
+
+    let (mut down_r, down_w) = tokio::io::split(down_stream);
+    let down_w = Arc::new(Mutex::new(down_w));
+    let remote_w = Arc::new(Mutex::new(remote_w));
+    let mut remote_r = remote_r;
+
+    let rw_up = Arc::clone(&remote_w);
+    let up = async move {
+        loop {
+            match read_ws_frame_payload(&mut down_r).await? {
+                None | Some(WsFrameResult::Close) => break,
+                Some(WsFrameResult::Binary(b)) => {
+                    if !b.is_empty() {
+                        let mut w = rw_up.lock().await;
+                        write_ws_binary_masked_zero(&mut *w, &b).await?;
+                    }
+                }
+                Some(WsFrameResult::Text(t)) => {
+                    let mut w = rw_up.lock().await;
+                    if t == b"FIN:up" || t == b"RST" {
+                        write_ws_text(&mut *w, &t).await?;
+                        if t == b"RST" {
+                            break;
+                        }
+                    } else if t == b"PING" {
+                        write_ws_text(&mut *w, b"PING").await?;
+                    }
+                }
+                Some(WsFrameResult::Ping(p)) => {
+                    let mut w = rw_up.lock().await;
+                    write_ws_pong(&mut *w, &p).await?;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    };
+
+    let dw_dn = Arc::clone(&down_w);
+    let dn = async move {
+        loop {
+            match read_ws_frame_payload(&mut remote_r).await? {
+                None | Some(WsFrameResult::Close) => break,
+                Some(WsFrameResult::Binary(b)) => {
+                    if !b.is_empty() {
+                        let mut w = dw_dn.lock().await;
+                        write_ws_binary_masked_zero(&mut *w, &b).await?;
+                    }
+                }
+                Some(WsFrameResult::Text(t)) => {
+                    let mut w = dw_dn.lock().await;
+                    write_ws_text(&mut *w, &t).await?;
+                    if t == b"RST" {
+                        break;
+                    }
+                }
+                Some(WsFrameResult::Ping(p)) => {
+                    let mut w = dw_dn.lock().await;
+                    write_ws_pong(&mut *w, &p).await?;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    };
+
+    tokio::select! {
+        r = up => r?,
+        r = dn => r?,
+    }
+    Ok(())
+}
 
 pub fn parse_query_param(uri: &hyper::Uri, key: &str) -> Option<String> {
     let qs = uri.query().unwrap_or("");

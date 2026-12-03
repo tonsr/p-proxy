@@ -446,6 +446,47 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .context("invalid bind address/port")?;
         let listener = TcpListener::bind(bind).await?;
+        // 启动横幅：代理面 / 管理面地址直接打到控制台，方便拷进客户端
+        {
+            let ws_p = cfg
+                .proxy_server
+                .ws_proxy
+                .as_ref()
+                .filter(|c| c.enable)
+                .map(|c| c.path.as_str());
+            let ui_p = cfg
+                .proxy_server
+                .web_ui
+                .as_ref()
+                .filter(|c| c.enable)
+                .map(|c| c.path.as_str());
+            let mut protos: Vec<&str> = Vec::new();
+            if cfg.proxy_server.http_proxy_enable {
+                protos.push("HTTP");
+            }
+            if cfg.proxy_server.https_proxy_enable {
+                protos.push("HTTPS");
+            }
+            if cfg.proxy_server.socks5_proxy_enable {
+                protos.push("SOCKS5");
+            }
+            eprintln!("──────────────────────────────────────────────────────────");
+            eprintln!(
+                " p-proxy {}   node={}",
+                cfg.version.as_deref().unwrap_or("-"),
+                cfg.proxy_server.node_name.as_deref().unwrap_or("-")
+            );
+            if !protos.is_empty() {
+                eprintln!(" 代理面  {:<18} →  {}", protos.join("/"), bind);
+            }
+            if let Some(p) = ws_p {
+                eprintln!(" 代理面  {:<18} →  ws://{}{}", "WS/WSS", bind, p);
+            }
+            if let Some(p) = ui_p {
+                eprintln!(" 管理面  {:<18} →  http://{}{}", "Web UI", bind, p);
+            }
+            eprintln!("──────────────────────────────────────────────────────────");
+        }
         tracing::info!(%bind, "listening");
         let conn_sem = make_conn_sem(cfg.proxy_server.max_conn);
         spawn_signal_tasks(state.clone());
@@ -1068,117 +1109,58 @@ async fn route_http(
                     ));
                 }
             }
-            let proxy_target = match ws_server::parse_query_param(req.uri(), "proxy") {
-                Some(v) => v,
-                None => {
-                    tracing::warn!(%client_addr, "missing proxy param");
-                    return Ok(ws_server::plain_response(
-                        hyper::StatusCode::BAD_REQUEST,
-                        "missing proxy param",
-                    ))
-                }
-            };
-            let (host, port) = match proxy_target.rsplit_once(':') {
-                Some((h, p)) => match p.parse::<u16>() {
-                    Ok(port) => (h.to_string(), port),
-                    _ => {
-                        return Ok(ws_server::plain_response(
-                            hyper::StatusCode::BAD_REQUEST,
-                            "invalid proxy param (host:port)",
-                        ));
-                    }
-                },
-                None => {
-                    return Ok(ws_server::plain_response(
-                        hyper::StatusCode::BAD_REQUEST,
-                        "invalid proxy param (host:port)",
-                    ));
-                }
-            };
-            // 先按规则匹配；命中则经代理转发，未命中再走本地直连并做直连/白名单校验
-            let mut ip = host.parse::<std::net::IpAddr>().ok();
-            // 白名单优先直连：命中即跳过规则匹配
-            let prefer = proxy::prefer_direct(
-                cfg.proxy_server.allow_direct_access,
-                direct_policy.as_deref(),
-                &host,
-                port,
-                &mut ip,
-                dns.as_deref(),
-            )
-            .await;
-            let mut chosen = if prefer { None } else { rules.select_rule(&host, port, ip) };
-            if chosen.is_none() && !prefer {
-                if let Some(ref d) = dns {
-                    if let Ok(Some(resolved)) = d.resolve_ip(&host).await {
-                        tracing::info!("resolve domain {} to ip {}", host, resolved);
-                        ip = Some(resolved);
-                        chosen = rules.select_rule(&host, port, Some(resolved));
-                        tracing::info!("chosen rule: {:?}", chosen);
-                    }
-                }
+            // 客户端必须声明协议版本：header `ws-proxy: <version>`，与本机一致才允许升级。
+            // 不一致直接回 HTTP 错误给前端，不消耗 upgrade。
+            let local_version = cfg.version.clone().unwrap_or_default();
+            if local_version.is_empty() {
+                tracing::warn!(%client_addr, "ws proxy rejected: server version not configured");
+                return Ok(ws_server::plain_response(
+                    hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                    "server version not configured",
+                ));
             }
-            let chosen_rule = chosen.cloned();
-            if chosen_rule.is_none() {
-                if !cfg.proxy_server.allow_direct_access {
-                    return Ok(ws_server::plain_response(
-                        hyper::StatusCode::FORBIDDEN,
-                        "direct access disabled by config",
-                    ));
-                }
-                if !prefer {
-                    if let Err(reason) = proxy::check_direct(
-                        direct_policy.as_deref(),
-                        &host,
-                        port,
-                        &mut ip,
-                        dns.as_deref(),
-                    )
-                    .await
-                    {
-                        return Ok(ws_server::plain_response(
-                            hyper::StatusCode::FORBIDDEN,
-                            reason,
-                        ));
-                    }
-                }
-            }
-            let ws_proxy_header = req
+            let client_version = req
                 .headers()
                 .get("ws-proxy")
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string());
-            let same_protocol_downstream = cfg
-                .version
-                .as_ref()
-                .zip(ws_proxy_header.as_ref())
-                .map_or(false, |(a, b)| a == b);
+            match client_version {
+                None => {
+                    tracing::warn!(%client_addr, "ws proxy rejected: missing ws-proxy header");
+                    return Ok(ws_server::plain_response(
+                        hyper::StatusCode::BAD_REQUEST,
+                        "missing ws-proxy version header",
+                    ));
+                }
+                Some(v) if v != local_version => {
+                    tracing::warn!(%client_addr, client = %v, server = %local_version, "ws proxy rejected: version mismatch");
+                    let msg = format!("version mismatch: server={local_version} client={v}");
+                    return Ok(ws_server::plain_response(hyper::StatusCode::CONFLICT, &msg));
+                }
+                _ => {}
+            }
+            // 版本已一致：下游与上游（同为 pxy）可直接裸帧透传
+            let same_protocol_downstream = true;
             let version_for_tunnel = cfg.version.clone();
-            let ws_rule_label = chosen_rule
-                .as_ref()
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| "direct".to_string());
-            let ws_target = chosen_rule.as_ref().map(|r| r.targets.clone());
-            let (ws_srv, ws_up) =
-                proxy::describe_upstream(ws_target.as_deref().unwrap_or(&[]), &host, port);
-            let ws_guard = events.conn(
-                client_addr.ip(),
-                crate::events::ClientProto::Ws,
-                ws_srv,
-                None,
-                &ws_rule_label,
-                ws_up,
-                &host,
-                port,
-            );
-            // Manual upgrade so we get the raw stream for same-protocol raw relay.
+            let cfg_in = cfg.clone();
+            let rules_in = rules.clone();
+            let dns_in = dns.clone();
+            let direct_policy_in = direct_policy.clone();
+            let events_in = events.clone();
+
+            // Manual upgrade：拿到原始流，才能自己解析首帧、并支持同协议透传
             match ws_server::websocket_upgrade_manual(req) {
                 Ok((resp, on_upgrade)) => {
-                    let host = host.clone();
                     tokio::spawn(async move {
                         if let Some(m) = metrics() {
                             m.on_ws_open();
                         }
+                        let reject = |reason: String| {
+                            tracing::warn!(%client_addr, "ws tunnel rejected: {reason}");
+                            if let Some(m) = metrics() {
+                                m.on_ws_close();
+                            }
+                        };
                         let upgraded = match on_upgrade.await {
                             Ok(u) => u,
                             Err(e) => {
@@ -1186,7 +1168,104 @@ async fn route_http(
                                 return;
                             }
                         };
-                        let stream = hyper_util::rt::TokioIo::new(upgraded);
+                        let mut stream = hyper_util::rt::TokioIo::new(upgraded);
+                        // 首帧 CONNECT：0x01 | ulen(u16 BE) | "host:port"
+                        let proxy_target = match tokio::time::timeout(
+                            std::time::Duration::from_secs(300),
+                            ws_server::read_connect_frame(&mut stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => {
+                                reject(format!("bad CONNECT frame: {e:#}"));
+                                return;
+                            }
+                            Err(_) => {
+                                reject("CONNECT frame timeout".to_string());
+                                return;
+                            }
+                        };
+                        let (host, port) = match proxy_target.rsplit_once(':') {
+                            Some((h, p)) => match p.parse::<u16>() {
+                                Ok(port) if !h.is_empty() => (h.to_string(), port),
+                                _ => {
+                                    reject(format!("invalid target: {proxy_target}"));
+                                    return;
+                                }
+                            },
+                            None => {
+                                reject(format!("invalid target: {proxy_target}"));
+                                return;
+                            }
+                        };
+                        // 先按规则匹配；命中则经代理转发，未命中再走本地直连并做直连/白名单校验
+                        let mut ip = host.parse::<std::net::IpAddr>().ok();
+                        let prefer = proxy::prefer_direct(
+                            cfg_in.proxy_server.allow_direct_access,
+                            direct_policy_in.as_deref(),
+                            &host,
+                            port,
+                            &mut ip,
+                            dns_in.as_deref(),
+                        )
+                        .await;
+                        let mut chosen = if prefer {
+                            None
+                        } else {
+                            rules_in.select_rule(&host, port, ip)
+                        };
+                        if chosen.is_none() && !prefer {
+                            if let Some(ref d) = dns_in {
+                                if let Ok(Some(resolved)) = d.resolve_ip(&host).await {
+                                    tracing::debug!("resolve domain {} to ip {}", host, resolved);
+                                    ip = Some(resolved);
+                                    chosen = rules_in.select_rule(&host, port, Some(resolved));
+                                    tracing::debug!("chosen rule: {:?}", chosen);
+                                }
+                            }
+                        }
+                        let chosen_rule = chosen.cloned();
+                        if chosen_rule.is_none() {
+                            if !cfg_in.proxy_server.allow_direct_access {
+                                reject("direct access disabled by config".to_string());
+                                return;
+                            }
+                            if !prefer {
+                                if let Err(reason) = proxy::check_direct(
+                                    direct_policy_in.as_deref(),
+                                    &host,
+                                    port,
+                                    &mut ip,
+                                    dns_in.as_deref(),
+                                )
+                                .await
+                                {
+                                    reject(reason.to_string());
+                                    return;
+                                }
+                            }
+                        }
+                        let ws_rule_label = chosen_rule
+                            .as_ref()
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| "direct".to_string());
+                        let ws_target = chosen_rule.as_ref().map(|r| r.targets.clone());
+                        let (ws_srv, ws_up) = proxy::describe_upstream(
+                            ws_target.as_deref().unwrap_or(&[]),
+                            &host,
+                            port,
+                        );
+                        let ws_guard = events_in.conn(
+                            client_addr.ip(),
+                            crate::events::ClientProto::Ws,
+                            ws_srv,
+                            None,
+                            &ws_rule_label,
+                            ws_up,
+                            &host,
+                            port,
+                        );
                         match ws_server::serve_ws_tunnel_via_rule_or_direct_with_upgraded(
                             stream,
                             client_addr,

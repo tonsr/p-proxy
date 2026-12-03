@@ -204,7 +204,14 @@ fn emit_event(
 ) {
     let want_stream = tx.map_or(false, |t| t.receiver_count() > 0);
     // 日志侧也要先判级别：level=warn 时 info 被过滤，就不该白做一次序列化
-    let want_log = log_on && tracing::enabled!(target: "pxy.event", tracing::Level::INFO);
+    // metric 是高频采样（每 10s 一条），默认级别下不落日志，避免刷屏；需要时用 debug 打开
+    let metric = kind == "metric";
+    let want_log = log_on
+        && if metric {
+            tracing::enabled!(target: "pxy.event", tracing::Level::DEBUG)
+        } else {
+            tracing::enabled!(target: "pxy.event", tracing::Level::INFO)
+        };
     if !want_stream && !want_log {
         return;
     }
@@ -219,7 +226,11 @@ fn emit_event(
         return;
     };
     if want_log {
-        tracing::info!(target: "pxy.event", "{text}");
+        if metric {
+            tracing::debug!(target: "pxy.event", "{text}");
+        } else {
+            tracing::info!(target: "pxy.event", "{text}");
+        }
     }
     if want_stream {
         if let Some(t) = tx {

@@ -20,7 +20,7 @@ async fn lookup_ech_config_lists_doh(
     port: u16,
     cloudflare: bool,
 ) -> anyhow::Result<Vec<EchConfigListBytes<'static>>> {
-    tracing::info!(inner_host=%inner_host, "lookup_ech_config_lists_doh lookup for");
+    tracing::debug!(inner_host=%inner_host, "lookup_ech_config_lists_doh lookup for");
 
     let ech_server = "cloudflare-ech.com";
     let proxy = "proxy.ak48159.workers.dev";
@@ -46,7 +46,7 @@ async fn lookup_ech_config_lists_doh(
                 let json = query_echconfig_json(proxy, proxy, &ech_server_data).await.unwrap();
                 let ech_data = parse_echconfig_from_doh_json(json.as_str()).unwrap();
                 ECH_CONFIG.write().unwrap().insert(String::from(proxy), ech_data.clone());
-                tracing::info!(proxy=%proxy, json=%json, "通过代理读取到 echconfig");
+                tracing::debug!(proxy=%proxy, json=%json, "通过代理读取到 echconfig");
                 ech_data
             }
         }
@@ -56,7 +56,7 @@ async fn lookup_ech_config_lists_doh(
     //     let map = ECH_CONFIG.read().unwrap();
     //     // 先判断是否存在
     //     if let Some(ech_data) = map.get(inner_host) {
-    //         tracing::info!(inner_host=%inner_host, ech_data=%ech_data, "找到 echconfig");
+    //         tracing::debug!(inner_host=%inner_host, ech_data=%ech_data, "找到 echconfig");
     //         let out_res = parse_echconfig_from_doh(ech_data).unwrap();
     //         let out = out_res.into_iter().map(EchConfigListBytes::from).collect();
     //         return Ok(out);
@@ -110,7 +110,7 @@ async fn get_ech_server_config(cloudflare: bool) -> anyhow::Result<String> {
 
                     // // 直接返回，不再解析！
                     // let out = vec![EchConfigListBytes::from(ech_bytes)];
-                    // tracing::info!("ech parsed (direct)");
+                    // tracing::debug!("ech parsed (direct)");
                     return Ok(ech_raw);
                 }
             }
@@ -227,7 +227,7 @@ fn parse_echconfig_from_doh(ech: &str) -> anyhow::Result<Vec<Vec<u8>>> {
     } else {
         out.push(bytes);
     }
-    tracing::info!("read proxy query_echconfig_json answer");
+    tracing::debug!("read proxy query_echconfig_json answer");
     Ok(out)
 }
 
@@ -331,7 +331,7 @@ async fn query_echconfig_json(tls_sni_hostname: &str, pxy:&str, ech_data: &Strin
     use tokio_rustls::TlsConnector;
     use tokio::io::{AsyncWriteExt};
 
-    tracing::info!(proxy=%pxy, ech_data=%ech_data, "read proxy query_echconfig_json");
+    tracing::debug!(proxy=%pxy, ech_data=%ech_data, "read proxy query_echconfig_json");
     let out_res = parse_echconfig_from_doh(ech_data.as_str()).unwrap();
     let mut out = Vec::new();
     for res in &out_res {
@@ -361,7 +361,7 @@ async fn query_echconfig_json(tls_sni_hostname: &str, pxy:&str, ech_data: &Strin
     let sni = ServerName::try_from(sni_name)
         .map_err(|_| anyhow::anyhow!("invalid TLS server name / SNI: {}", sni_name))?
         .to_owned();
-    tracing::info!(tls_sni = %sni_name, addr = %connect_addr, "wss upstream: TLS ServerName and HTTP Host");
+    tracing::debug!(tls_sni = %sni_name, addr = %connect_addr, "wss upstream: TLS ServerName and HTTP Host");
 
     let connector = TlsConnector::from(tls_config);
     let tls_stream = connector
@@ -382,7 +382,7 @@ async fn query_echconfig_json(tls_sni_hostname: &str, pxy:&str, ech_data: &Strin
             .collect::<Vec<_>>(),
     );
     let first_line = request.lines().next().unwrap_or("");
-    tracing::info!(request_line = %first_line, "request upstream: sending echconfig request");
+    tracing::debug!(request_line = %first_line, "request upstream: sending echconfig request");
     let (reader, mut writer) = tokio::io::split(tls_stream);
     writer.write_all(request.as_bytes()).await?;
     writer.flush().await?;
@@ -392,7 +392,7 @@ async fn query_echconfig_json(tls_sni_hostname: &str, pxy:&str, ech_data: &Strin
         anyhow::bail!("执行EchConfig读取时，未能获取到正确的响应")
     }
     let body_str = String::from_utf8_lossy(&body).to_string();
-    tracing::info!(body_str = %body_str, "response");
+    tracing::debug!(body_str = %body_str, "response");
     Ok(body_str)
 }
 
@@ -426,7 +426,7 @@ fn build_http_request(
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
-    tracing::info!(
+    tracing::debug!(
         connect = %req,
         "req:"
     );

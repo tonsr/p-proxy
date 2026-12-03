@@ -52,7 +52,7 @@ fn build_upgrade_request(
 async fn resolve_connect_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     if host.parse::<IpAddr>().is_ok() {
         let addr = (host.parse::<IpAddr>().unwrap(), port).into();
-        tracing::info!(
+        tracing::debug!(
             connect = %addr,
             "wss upstream: URL host is IP, connecting directly (Host header from config)"
         );
@@ -61,7 +61,7 @@ async fn resolve_connect_addr(host: &str, port: u16) -> Result<std::net::SocketA
         let addrs: Vec<std::net::SocketAddr> =
             tokio::net::lookup_host((host, port)).await.context("dns lookup")?.collect();
         let first = addrs.into_iter().next().context("domain resolved to no address")?;
-        tracing::info!(
+        tracing::debug!(
             connect = %first,
             url_domain = %host,
             "wss upstream: resolved URL domain to IP, connecting (Host header from config)"
@@ -90,7 +90,7 @@ pub async fn connect_wss_raw(
     let tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
-    tracing::info!(addr = %connect_addr, tcp_host = %tcp_connect_host, "wss upstream: tcp connected");
+    tracing::debug!(addr = %connect_addr, tcp_host = %tcp_connect_host, "wss upstream: tcp connected");
 
     // let sni_name = if tls_sni_hostname.ends_with(".workers.dev") {
     //     "cloudfleare-ech.com"
@@ -101,7 +101,7 @@ pub async fn connect_wss_raw(
     let sni = ServerName::try_from(sni_name)
         .map_err(|_| anyhow::anyhow!("invalid TLS server name / SNI: {}", sni_name))?
         .to_owned();
-    tracing::info!(tls_sni = %sni_name, addr = %connect_addr, host_header = %host_header, "wss upstream: TLS ServerName and HTTP Host");
+    tracing::debug!(tls_sni = %sni_name, addr = %connect_addr, host_header = %host_header, "wss upstream: TLS ServerName and HTTP Host");
 
     let connector = TlsConnector::from(tls_config);
     let tls_stream = connector
@@ -118,7 +118,7 @@ pub async fn connect_wss_raw(
             .collect::<Vec<_>>(),
     );
     let first_line = request.lines().next().unwrap_or("");
-    tracing::info!(request_line = %first_line, host_in_request = %host_header, "wss upstream: sending upgrade request");
+    tracing::debug!(request_line = %first_line, host_in_request = %host_header, "wss upstream: sending upgrade request");
     let (mut reader, mut writer) = tokio::io::split(tls_stream);
     writer.write_all(request.as_bytes()).await?;
     writer.flush().await?;
@@ -138,7 +138,7 @@ pub async fn connect_wss_raw(
         }
         n += read;
     }
-    tracing::info!("read end");
+    tracing::debug!("read end");
     let head = std::str::from_utf8(&buf[..n]).context("upgrade response not utf8")?;
     let status_line = head.lines().next().unwrap_or("");
     if head.starts_with("HTTP/1.1 429") || head.starts_with("HTTP/1.0 429") {
@@ -153,7 +153,7 @@ pub async fn connect_wss_raw(
         );
         anyhow::bail!("upstream did not return 101 Switching Protocols: {}", status_line);
     }
-    tracing::info!(response_status = %status_line, "wss upstream: upgrade ok, 101 Switching Protocols");
+    tracing::debug!(response_status = %status_line, "wss upstream: upgrade ok, 101 Switching Protocols");
 
     Ok((reader, writer))
 }
@@ -173,7 +173,7 @@ pub async fn connect_ws_raw(
     let mut tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
-    tracing::info!(addr = %connect_addr, "ws upstream: tcp connected");
+    tracing::debug!(addr = %connect_addr, "ws upstream: tcp connected");
 
     let request = build_upgrade_request(
         path_and_query,
@@ -184,7 +184,7 @@ pub async fn connect_ws_raw(
             .collect::<Vec<_>>(),
     );
     let first_line = request.lines().next().unwrap_or("");
-    tracing::info!(request_line = %first_line, host_in_request = %host_header, "ws upstream: sending upgrade request");
+    tracing::debug!(request_line = %first_line, host_in_request = %host_header, "ws upstream: sending upgrade request");
 
     tcp.write_all(request.as_bytes()).await?;
     tcp.flush().await?;
@@ -219,7 +219,7 @@ pub async fn connect_ws_raw(
         );
         anyhow::bail!("upstream did not return 101: {}", status_line);
     }
-    tracing::info!(response_status = %status_line, "ws upstream: upgrade ok, 101 Switching Protocols");
+    tracing::debug!(response_status = %status_line, "ws upstream: upgrade ok, 101 Switching Protocols");
 
     let (r, w) = tcp.into_split();
     Ok((r, w))

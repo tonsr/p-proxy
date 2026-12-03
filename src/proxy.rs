@@ -815,19 +815,21 @@ pub async fn tunnel_upgraded_stream(
 pub type WsRemoteReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 pub type WsRemoteWriter = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 
-/// Connect to WSS/WS upstream only (no tunnel). Used to overlap with on_upgrade so browser doesn't timeout.
+/// 只建连（TCP + TLS + HTTP upgrade），不发首帧。
+/// 返回 `(reader, writer, legacy)`：legacy=true 表示目标已在 URL 里（旧协议），无需首帧。
 /// If `version` is Some, adds header "ws-proxy: <version>" for same-protocol relay identification.
-async fn connect_ws_proxy_upstream(
-    host: &str,
-    port: u16,
+pub async fn connect_ws_upstream_raw(
+    dest: &str,
     url_template: &str,
     headers: &std::collections::BTreeMap<String, String>,
     wss_ech: Option<&crate::model::WssEchSettings>,
     version: Option<&str>,
-) -> anyhow::Result<(WsRemoteReader, WsRemoteWriter)> {
-    let dest = format!("{host}:{port}");
-    let url = url_template.replace("{domain}", &dest);
+) -> anyhow::Result<(WsRemoteReader, WsRemoteWriter, bool)> {
+    let url = url_template.replace("{domain}", dest);
     let parsed = url::Url::parse(&url).map_err(|e| anyhow::anyhow!("invalid ws url: {}", e))?;
+    // 旧协议（URL query 带 proxy=）由 worker 在 upgrade 阶段直接建连，不发首帧；
+    // 新协议（URL 无 proxy，token 走 X-Pxy-Token 头）由首帧 CONNECT 指定目标。
+    let legacy_url_proxy = parsed.query_pairs().any(|(k, _)| k == "proxy");
     let ws_host = parsed.host_str().context("url has no host")?;
     let ws_port = parsed.port_or_known_default().unwrap_or(if url.starts_with("wss://") { 443 } else { 80 });
     let path = parsed.path();
@@ -900,7 +902,7 @@ async fn connect_ws_proxy_upstream(
             tracing::warn!(url = %url, "wss raw upstream failed: {}", e);
             e
         })?;
-        Ok((Box::new(r), Box::new(w)))
+        Ok((Box::new(r), Box::new(w), legacy_url_proxy))
     } else {
         let (r, w) = crate::ws_upstream_raw::connect_ws_raw(
             ws_host,
@@ -914,134 +916,164 @@ async fn connect_ws_proxy_upstream(
             tracing::warn!(url = %url, "ws raw upstream failed: {}", e);
             e
         })?;
-        Ok((Box::new(r), Box::new(w)))
+        Ok((Box::new(r), Box::new(w), legacy_url_proxy))
     }
 }
 
+/// 建连 + 预热池 + 首帧：CONNECT 侧统一入口。
+pub async fn connect_ws_proxy_upstream(
+    host: &str,
+    port: u16,
+    url_template: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    wss_ech: Option<&crate::model::WssEchSettings>,
+    version: Option<&str>,
+) -> anyhow::Result<(WsRemoteReader, WsRemoteWriter)> {
+    let dest = format!("{host}:{port}");
+    // 含 {domain} 的模板依赖具体目标，无法预热
+    let can_pool = !url_template.contains("{domain}");
+    if can_pool {
+        let pool = crate::ws_pool::get_pool(url_template, headers, wss_ech, version);
+        if let Some(pair) = pool.take(&dest).await {
+            tracing::debug!(dest = %dest, "ws pool: hit");
+            pool.ensure_filled();
+            return Ok(pair);
+        }
+        pool.ensure_filled();
+    }
+    let (r, mut w, legacy) =
+        connect_ws_upstream_raw(&dest, url_template, headers, wss_ech, version).await?;
+    if !legacy {
+        let frame = crate::ws_upstream_raw::build_connect_frame(&dest);
+        crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &frame)
+            .await
+            .map_err(|e| anyhow::anyhow!("send connect frame: {}", e))?;
+    }
+    Ok((r, w))
+}
+
+/// 双向桥接 client <-> ws upstream。
+///
+/// 控制帧约定（worker 与本端共用）：
+/// - 数据一律 binary 帧（掩码 0，零拷贝）
+/// - `FIN:up`   client 读端 EOF 时发给上游，表示本方向不再写
+/// - `FIN:down` 上游 TCP EOF 时由 worker 发来，本端据此关 client 写端
+/// - `PING`/`PONG`  30s 保活（CF 边缘约 100s 空闲回收）
+/// - `RST`     立即断开
+///
+/// 半关闭语义：client EOF 后不立刻收尾，继续等上游把剩余数据读完再结束。
+pub async fn bridge_to_ws_upstream<C>(
+    client: C,
+    mut remote_r: WsRemoteReader,
+    remote_w: WsRemoteWriter,
+) -> anyhow::Result<(u64, u64)>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use crate::ws_upstream_raw::{
+        read_ws_frame_payload, write_ws_binary_masked_zero, write_ws_pong, write_ws_text,
+        WsFrameResult,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let up_bytes = std::sync::Arc::new(AtomicU64::new(0));
+    let down_bytes = std::sync::Arc::new(AtomicU64::new(0));
+
+    let c2w = {
+        let remote_w = std::sync::Arc::clone(&remote_w);
+        let up_bytes = std::sync::Arc::clone(&up_bytes);
+        async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                let n = cr.read(&mut buf).await?;
+                if n == 0 {
+                    let mut w = remote_w.lock().await;
+                    let _ = write_ws_text(&mut *w, b"FIN:up").await;
+                    break;
+                }
+                up_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                let mut w = remote_w.lock().await;
+                write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
+            }
+            anyhow::Ok(())
+        }
+    };
+
+    let w2c = {
+        let remote_w = std::sync::Arc::clone(&remote_w);
+        let down_bytes = std::sync::Arc::clone(&down_bytes);
+        async move {
+            let mut hb = tokio::time::interval(KEEPALIVE);
+            hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            hb.tick().await;
+            loop {
+                tokio::select! {
+                    _ = hb.tick() => {
+                        let mut w = remote_w.lock().await;
+                        if write_ws_text(&mut *w, b"PING").await.is_err() { break; }
+                    }
+                    r = read_ws_frame_payload(&mut *remote_r) => {
+                        match r? {
+                            Some(WsFrameResult::Binary(p)) if !p.is_empty() => {
+                                down_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
+                                cw.write_all(&p).await?;
+                            }
+                            Some(WsFrameResult::Text(t)) => {
+                                if t == b"FIN:down" {
+                                    let _ = cw.shutdown().await;
+                                    break;
+                                }
+                            }
+                            Some(WsFrameResult::Ping(p)) => {
+                                let mut w = remote_w.lock().await;
+                                write_ws_pong(&mut *w, &p).await?;
+                            }
+                            Some(WsFrameResult::Close) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            anyhow::Ok(())
+        }
+    };
+
+    let mut c2w = Box::pin(c2w);
+    let mut w2c = Box::pin(w2c);
+    let mut c2w_done = false;
+    loop {
+        tokio::select! {
+            r = &mut c2w, if !c2w_done => { r?; c2w_done = true; }
+            r = &mut w2c => { r?; break; }
+        }
+    }
+    Ok((
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed),
+    ))
+}
+
 /// Tunnel client <-> already-connected WSS upstream (so we can overlap WSS connect with CONNECT upgrade).
-/// 参考实现：CONNECT(https_proxy) 时 body 为空，不向上游发首帧，目标已在 URL proxy={domain} 中；仅 http_proxy(GET) 才发首帧(body=请求内容)。
 async fn tunnel_ws_proxy_loop(
     client: TokioIo<hyper::upgrade::Upgraded>,
     _host: &str,
     _port: u16,
-    mut remote_r: WsRemoteReader,
+    remote_r: WsRemoteReader,
     remote_w: WsRemoteWriter,
 ) -> anyhow::Result<(u64, u64)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let up_bytes = std::sync::Arc::new(AtomicU64::new(0));
-    let down_bytes = std::sync::Arc::new(AtomicU64::new(0));
-
-    let c2w = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        let up_bytes = std::sync::Arc::clone(&up_bytes);
-        async move {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = cr.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                up_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                let mut w = remote_w.lock().await;
-                crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    let w2c = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        let down_bytes = std::sync::Arc::clone(&down_bytes);
-        async move {
-            loop {
-                match crate::ws_upstream_raw::read_ws_frame_payload(&mut *remote_r).await? {
-                    Some(crate::ws_upstream_raw::WsFrameResult::Binary(p)) if !p.is_empty() => {
-                        down_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
-                        cw.write_all(&p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Ping(p)) => {
-                        let mut w = remote_w.lock().await;
-                        crate::ws_upstream_raw::write_ws_pong(&mut *w, &p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Close) | None => break,
-                    _ => {}
-                }
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    tokio::select! {
-        r = c2w => r?,
-        r = w2c => r?,
-    }
-    Ok((
-        up_bytes.load(Ordering::Relaxed),
-        down_bytes.load(Ordering::Relaxed),
-    ))
+    bridge_to_ws_upstream(client, remote_r, remote_w).await
 }
 
 async fn tunnel_tcp_to_ws_upstream(
     client: TcpStream,
-    mut remote_r: WsRemoteReader,
+    remote_r: WsRemoteReader,
     remote_w: WsRemoteWriter,
 ) -> anyhow::Result<(u64, u64)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let up_bytes = std::sync::Arc::new(AtomicU64::new(0));
-    let down_bytes = std::sync::Arc::new(AtomicU64::new(0));
-
-    let c2w = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        let up_bytes = std::sync::Arc::clone(&up_bytes);
-        async move {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = cr.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                up_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                let mut w = remote_w.lock().await;
-                crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    let w2c = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        let down_bytes = std::sync::Arc::clone(&down_bytes);
-        async move {
-            loop {
-                match crate::ws_upstream_raw::read_ws_frame_payload(&mut *remote_r).await? {
-                    Some(crate::ws_upstream_raw::WsFrameResult::Binary(p)) if !p.is_empty() => {
-                        down_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
-                        cw.write_all(&p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Ping(p)) => {
-                        let mut w = remote_w.lock().await;
-                        crate::ws_upstream_raw::write_ws_pong(&mut *w, &p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Close) | None => break,
-                    _ => {}
-                }
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    tokio::select! {
-        r = c2w => r?,
-        r = w2c => r?,
-    }
-    Ok((
-        up_bytes.load(Ordering::Relaxed),
-        down_bytes.load(Ordering::Relaxed),
-    ))
+    bridge_to_ws_upstream(client, remote_r, remote_w).await
 }
 
 async fn tunnel_via_http_proxy(

@@ -9,6 +9,7 @@ mod tls;
 mod ws_rate_limit;
 mod events;
 mod ws_upstream_raw;
+mod ws_pool;
 mod wss_ech;
 mod ui;
 mod metrics;

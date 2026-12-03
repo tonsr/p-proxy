@@ -229,6 +229,8 @@ pub async fn connect_ws_raw(
 #[derive(Debug)]
 pub enum WsFrameResult {
     Binary(Vec<u8>),
+    /// Text frame: control channel (`FIN:down` / `PONG` / ...).
+    Text(Vec<u8>),
     Ping(Vec<u8>),
     Close,
 }
@@ -289,6 +291,27 @@ pub async fn write_ws_binary_masked_zero<W: AsyncWriteExt + Unpin + ?Sized>(
     Ok(())
 }
 
+/// Write a WebSocket text frame (control channel: `PING` / `FIN:up` / `RST`).
+pub async fn write_ws_text<W: AsyncWriteExt + Unpin + ?Sized>(
+    w: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_frame_header(w, 0x1, payload.len(), true).await?;
+    w.write_all(payload).await?;
+    Ok(())
+}
+
+/// Build the CONNECT first frame: `0x01 | ulen(u16 BE) | target`.
+/// 首帧必须单独成帧，且紧跟 upgrade 完成之后发出（worker 侧 3 秒超时）。
+pub fn build_connect_frame(target: &str) -> Vec<u8> {
+    let t = target.as_bytes();
+    let mut f = Vec::with_capacity(3 + t.len());
+    f.push(0x01);
+    f.extend_from_slice(&(t.len() as u16).to_be_bytes());
+    f.extend_from_slice(t);
+    f
+}
+
 /// Read one WebSocket frame (server -> client), return typed result; supports binary, continuation, ping, pong, close.
 pub async fn read_ws_frame_payload<R: AsyncReadExt + Unpin + ?Sized>(r: &mut R) -> io::Result<Option<WsFrameResult>> {
     let mut hdr = [0u8; 2];
@@ -323,7 +346,8 @@ pub async fn read_ws_frame_payload<R: AsyncReadExt + Unpin + ?Sized>(r: &mut R) 
     }
 
     match opcode {
-        0x2 => Ok(Some(WsFrameResult::Binary(payload))), // binary
+        0x1 => Ok(Some(WsFrameResult::Text(payload))), // text: control channel
+        0x2 => Ok(Some(WsFrameResult::Binary(payload))), // binary: raw tcp bytes
         0x8 => Ok(Some(WsFrameResult::Close)),          // close
         0x9 => Ok(Some(WsFrameResult::Ping(payload))), // ping: caller must send Pong
         0xA => Ok(Some(WsFrameResult::Binary(vec![]))), // pong, ignore

@@ -454,7 +454,7 @@ async fn tunnel_via_ws_proxy(
         })
     };
 
-    let (mut remote_r, remote_w) = match conn_result {
+    let (remote_r, mut remote_w) = match conn_result {
         Ok(conn) => conn,
         Err(e) => {
             let _ = reply_socks5(&mut client, 0x01, "0.0.0.0", 0).await;
@@ -462,50 +462,15 @@ async fn tunnel_via_ws_proxy(
         }
     };
 
-    reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
-    let remote_w = std::sync::Arc::new(tokio::sync::Mutex::new(remote_w));
-    let (mut cr, mut cw) = client.into_split();
-
-    let c2w = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        async move {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = cr.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                let mut w = remote_w.lock().await;
-                crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    let w2c = {
-        let remote_w = std::sync::Arc::clone(&remote_w);
-        async move {
-            loop {
-                match crate::ws_upstream_raw::read_ws_frame_payload(&mut *remote_r).await? {
-                    Some(crate::ws_upstream_raw::WsFrameResult::Binary(p)) if !p.is_empty() => {
-                        cw.write_all(&p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Ping(p)) => {
-                        let mut w = remote_w.lock().await;
-                        crate::ws_upstream_raw::write_ws_pong(&mut *w, &p).await?;
-                    }
-                    Some(crate::ws_upstream_raw::WsFrameResult::Close) | None => break,
-                    _ => {}
-                }
-            }
-            anyhow::Ok(())
-        }
-    };
-
-    tokio::select! {
-        r = c2w => r?,
-        r = w2c => r?,
+    // 新协议：URL 无 proxy= 时用首帧 CONNECT 指定目标（token 已在 upgrade header 里）
+    let legacy_url_proxy = parsed.query_pairs().any(|(k, _)| k == "proxy");
+    if !legacy_url_proxy {
+        let frame = crate::ws_upstream_raw::build_connect_frame(&dest);
+        crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut *remote_w, &frame).await?;
     }
+
+    reply_socks5(&mut client, 0x00, "0.0.0.0", 0).await?;
+    crate::proxy::bridge_to_ws_upstream(client, remote_r, remote_w).await?;
     Ok(())
 }
 

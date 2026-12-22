@@ -1,6 +1,6 @@
 [package]
 name = "p-proxy"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 # 开发构建：适度优化以降低启动期内存峰值（debug 默认 opt-level=0 易导致 500MB+ 峰值）

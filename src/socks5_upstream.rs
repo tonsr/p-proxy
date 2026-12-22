@@ -10,6 +10,7 @@ pub async fn connect_via_socks5(
     dest_port: u16,
 ) -> anyhow::Result<TcpStream> {
     let mut s = TcpStream::connect(format!("{upstream_host}:{upstream_port}")).await?;
+    let _ = s.set_nodelay(true);
 
     // greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
     s.write_all(&[0x05, 0x01, 0x00]).await?;

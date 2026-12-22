@@ -177,7 +177,9 @@ pub async fn handle_socks5(
         let result: anyhow::Result<(u64, u64)> = match rule.primary() {
             UpstreamTarget::HttpProxy { host: up_host, port: up_port } => {
                 let connect_fut = async {
-                    TcpStream::connect(format!("{up_host}:{up_port}")).await
+                    let s = TcpStream::connect(format!("{up_host}:{up_port}")).await?;
+                    let _ = s.set_nodelay(true);
+                    Ok::<_, std::io::Error>(s)
                 };
                 let mut upstream = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connect_fut).await {
                     Ok(Ok(s)) => s,

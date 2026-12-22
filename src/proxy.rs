@@ -726,6 +726,7 @@ pub(crate) async fn connect_direct(
     if let Some(ip) = ip {
         match TcpStream::connect(SocketAddr::new(ip, port)).await {
             Ok(s) => {
+                let _ = s.set_nodelay(true);
                 tracing::debug!(host, %ip, port, "direct connect via pre-resolved ip");
                 return Ok(s);
             }
@@ -734,7 +735,9 @@ pub(crate) async fn connect_direct(
             }
         }
     }
-    Ok(TcpStream::connect(format!("{host}:{port}")).await?)
+    let s = TcpStream::connect(format!("{host}:{port}")).await?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
 }
 
 async fn tunnel_direct_upgraded_stream(
@@ -1101,6 +1104,7 @@ async fn tunnel_via_http_proxy(
     upstream_port: u16,
 ) -> anyhow::Result<(u64, u64)> {
     let mut upstream = TcpStream::connect(format!("{upstream_host}:{upstream_port}")).await?;
+    let _ = upstream.set_nodelay(true);
     let connect_req = format!(
         "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n\r\n"
     );
@@ -1173,6 +1177,7 @@ pub async fn connect_tcp_via_http_proxy(
     target_port: u16,
 ) -> anyhow::Result<TcpStream> {
     let mut upstream = TcpStream::connect(format!("{upstream_host}:{upstream_port}")).await?;
+    let _ = upstream.set_nodelay(true);
     let connect_req = format!(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: keep-alive\r\n\r\n"
     );

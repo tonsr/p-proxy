@@ -553,6 +553,84 @@ $ stty size
 
 ---
 
+### 案例 10：手机零安装，把 `/system/bin/sh` 反向交给网关
+
+**痛点**：Android 手机在 4G / 公司 Wi-Fi 后面，只有出站，没有可被连入的端口；手上也没有 socat、
+没 root 装的 telnetd、连 `nc -e` 都被 toybox 砍了。但你想从家里那台常开的网关直接进手机的 shell。
+
+**做法**：`open-tunnels` 的 `target` 直接写 `exec:/system/bin/sh -i`。
+配置**只写在手机侧**（也就是有出站能力的那一侧），网关只管把 ws 入口开着。
+手机连上之后，网关本地立刻开始监听 `registry_address`，谁连这个端口，数据面就回到手机这边 `forkpty`
+刚拉起的那个 shell 上。
+
+```
+手机 (ws 客户端，只有出站)  ──wss──▶  CF / nginx  ──▶  网关 (ws 服务端 :1081)
+  exec:/system/bin/sh -i                              127.0.0.1:10022
+   （forkpty 起的真 pty） ◀──── 数据面对接 pty ─────  （网关本地监听）
+```
+
+手机侧 `config.yaml`（**全部配置就这一份**，这里只列关键部分，其余字段见 `config.example.yaml`）：
+
+```yaml
+proxy_server:
+  bind_port: 51900
+  node_name: android-phone
+
+  rules:
+    - name: to-gateway
+      target: 'wss://gw.example.net/pxy/ws'     # 网关的 ws 入口
+      headers:
+        - 'Host: gw.example.net'
+        - 'X-Pxy-Token: CHANGE_ME'              # 与网关 ws_proxy.token 一致
+        - 'ws-proxy: 202603161336'              # 必须与网关 version 完全一致
+      open-tunnels:
+        # exec 端点：不需要手机上跑任何监听服务
+        - tunnel_name: phone-sh
+          name: '手机 shell（exec）'
+          target: 'exec:/system/bin/sh -i'
+          registry_address: 127.0.0.1:10022     # 网关侧监听地址
+          type: tcp
+
+        # Termux 装了 bash 的话，用登录 shell 体验更好（行编辑 / 补全都在）
+        # - tunnel_name: termux-bash
+        #   target: 'exec:/data/data/com.termux/files/usr/bin/bash -l'
+        #   registry_address: 127.0.0.1:10023
+```
+
+网关侧 `rules` 可以留空，只留 ws 入口：
+
+```yaml
+proxy_server:
+  bind_port: 1081
+  ws_proxy:
+    enable: true
+    path: /ws
+    token: CHANGE_ME
+```
+
+```bash
+# 手机：启动即自动连网关（Termux 里 ./p-proxy，或 adb shell 里 su -c ./p-proxy）
+./p-proxy -c config.yaml
+
+# 网关：手机连上后 10022 就出现了
+ss -tlnp | grep 10022
+printf 'id\nexit\n' | telnet 127.0.0.1 10022     # 没 telnet 就用 nc 127.0.0.1 10022
+uid=10123(u0_a123) gid=10123(u0_a123)            # 普通 app 权限
+```
+
+`su -c` 起的那次拿到的就是 `uid=0(root)`；同一份配置，权限完全由**你启动 p-proxy 的那个 uid** 决定。
+
+要点：
+
+- **手机上什么都不用装**：不需要 socat、不需要 telnetd、不需要 `nc -e`、不需要 root 起服务，`/system/bin/sh` 本来就在，pty 由 p-proxy 自己 `forkpty` 分配。
+- **认证完全交给 ws 入口**：`registry_address` 一旦写到 `0.0.0.0:10022`，网关所在网络里任何人连上就是手机 shell。默认写 `127.0.0.1`，要给别人用就配 token / `users.auth_rules` / 前置 nginx 白名单，别裸奔。
+- 每个连接一条独立 ws + 一个独立 shell 进程；断开或 `exit` 后 `SIGHUP` 收尾并 `waitpid` 回收，不留僵尸。
+- pty 默认 40×120、`TERM=xterm-256color`；Android 的 toybox `sh` 行编辑比较弱，要方向键回滚历史就换 Termux 的 `bash -l` 或 `mksh`（路径见上面注释）。
+- 传文件走这条 pty 前记得 `stty raw -echo`，否则 `0x03`/`0x04` 会被行规程吃掉（实测 raw 下 1MB 二进制 md5 一致）。
+- 命令按空白切分、不解析引号，带空格参数的复杂命令写个包装脚本，`target` 指向脚本路径。
+
+---
+
 ## 规则匹配的准确语义
 
 - **`rules` 是选路器，不是权限边界**：它只决定「这个目标走不走这条上游」，不做授权。真正的访问控制在上游（带 ACL 的网关/网闸）或 `users.auth_rules`。所以 `target` 是**裸 SOCKS5 / HTTP 代理**（上游不做任何限制）时，`domains` 的粒度就是实际边界，`host:0` 等于该主机的全部端口放行；`target` 是带 ACL 的上游时，`domains` 可以放宽，细分交给上游。

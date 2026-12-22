@@ -345,6 +345,71 @@ git clone ssh://git@127.0.0.1:30022/app/repo.git
 
 ---
 
+### 案例 5：让内网 41 反向访问豆包云电脑
+
+**痛点**：豆包云电脑只给你出站，没有任何可被访问的入站端口；家里那台 armbian（41）虽然挂着公网域名，
+却碰不到云电脑上的任何服务和端口。而云电脑恰恰是**能主动连出去**的那一侧。
+
+**做法**：41 当 ws 服务端，云电脑当客户端，由**云电脑**在规则里声明「我要开放哪个端口」。
+41 收到声明后在本地起监听，谁连 41 的这个端口，就等于连到云电脑的那个端口。
+配置只写在云电脑侧，41 一行都不用加。
+
+```
+云电脑 (ws 客户端)  ──wss──▶  CF / nginx  ──▶  41 (ws 服务端 :1081)
+ 127.0.0.1:18089                                   127.0.0.1:30023
+  （真实服务）  ◀────────── 回转到云电脑 ──────────  （41 上对外监听）
+```
+
+云电脑侧 `config.yaml`：
+
+```yaml
+proxy_server:
+  bind_port: 51090
+  node_name: cloud-vm-01
+
+  rules:
+    - name: reverse
+      target: 'wss://gw.example.net/pxy/ws'     # 41 的 ws 入口（经 CF / nginx）
+      headers:
+        - 'Host: gw.example.net'
+        - 'X-Pxy-Token: CHANGE_ME'              # 与 41 的 ws_proxy.token 一致
+        - 'ws-proxy: 202603161336'              # 必须与 41 的 version 完全一致，否则 409
+      open-tunnels:
+        - tunnel_name: web-tunnel
+          name: '开放本地测试页'
+          target: 127.0.0.1:18089               # 云电脑上真正要暴露的服务
+          registry_address: 127.0.0.1:30023     # 41 上要监听的地址
+          type: tcp
+```
+
+41 侧只要 ws 入口开着、token 对得上，`rules` 可以是空的：
+
+```yaml
+proxy_server:
+  bind_port: 1081
+  ws_proxy:
+    enable: true
+    path: /ws
+    token: CHANGE_ME
+```
+
+```bash
+# 云电脑：启动后自建控制连接，41 立刻开始在 30023 上监听
+./p-proxy -c config.yaml
+
+# 41 上验证：拿到的就是云电脑 18089 的响应
+curl http://127.0.0.1:30023/
+```
+
+要点：
+
+- 控制面复用同一条 wss 入口，不额外起信令服务；数据面每条连接独立建一条 ws（首帧 `0x03` 带 `<node>/<name>#<seq>`）。
+- **ws 写端绝不能提前 `shutdown()`**：Cloudflare 收到 close_notify 会立刻掐断整条连接，并把还没转发的缓冲一起丢掉，表现为大响应稳定截断在 800K~1MB。p-proxy 内部只发 `FIN:down` 控制帧、由对端收尾关闭。
+- 前面套 nginx 必须 `proxy_buffering off`，并把 `proxy_read_timeout` 放大到小时级（隧道是长连接）。
+- 控制连接断了会按 1s→30s 指数退避重连；断线期间新到的连接直接关闭，不排队堆积。
+
+---
+
 ### 案例 6：两台网关级联（只有出站，不开入站端口）
 
 A 在一个隔离网里，B 在另一侧。B 只允许出站 443，边界不放任何入站端口：

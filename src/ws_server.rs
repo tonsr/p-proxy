@@ -435,15 +435,26 @@ where
     let up = async move {
         loop {
             match read_ws_frame_payload(&mut down_r).await? {
-                None | Some(WsFrameResult::Close) => break,
+                None | Some(WsFrameResult::Close) => {
+                    tracing::debug!("ws tunnel: downstream closed");
+                    break;
+                }
                 Some(WsFrameResult::Binary(b)) => {
                     if !b.is_empty() {
-                        tw.write_all(&b).await?;
+                        if let Err(e) = tw.write_all(&b).await {
+                            tracing::debug!(error = %e, "ws tunnel: tcp write failed");
+                            return Err(e.into());
+                        }
                     }
                 }
                 Some(WsFrameResult::Text(t)) => {
                     if t == b"FIN:up" {
                         let _ = tw.shutdown().await;
+                    } else if t == b"FIN:down" {
+                        // 对端 TCP 已读完：不会再有数据帧过来，把 EOF 传给本端并结束写方向。
+                        // 不 break 的话 up 会一直挂着等帧，而 peer 侧早已收尾。
+                        let _ = tw.shutdown().await;
+                        break;
                     } else if t == b"PING" {
                         let mut w = dw_up.lock().await;
                         write_ws_text(&mut *w, b"PONG").await?;
@@ -464,23 +475,47 @@ where
     let dw_dn = Arc::clone(&down_w);
     let dn = async move {
         let mut buf = [0u8; 16 * 1024];
+        let mut total: u64 = 0;
         loop {
-            let n = tr.read(&mut buf).await?;
+            let n = match tr.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::debug!(total, error = %e, "ws tunnel: tcp read failed");
+                    return Err(e.into());
+                }
+            };
             if n == 0 {
                 break;
             }
+            total += n as u64;
             let mut w = dw_dn.lock().await;
-            write_ws_binary_masked_zero(&mut *w, &buf[..n]).await?;
+            if let Err(e) = write_ws_binary_masked_zero(&mut *w, &buf[..n]).await {
+                tracing::debug!(total, error = %e, "ws tunnel: ws write failed");
+                return Err(e.into());
+            }
         }
-        // 上游读完：告诉下游别再等
+        tracing::debug!(total, "ws tunnel: tcp EOF");
+        // 上游读完：告诉下游别再等，并关掉 ws 写方向，让对端 up 立刻收到 Close 而不是干等收尾超时
         let mut w = dw_dn.lock().await;
+        // 只发控制帧告知对端，不 shutdown ws 写端：CF 收到 close_notify 会立即断掉整条连接并丢掉
+        // 尚未转发的缓冲数据，导致大响应尾部被截断。关闭交给对端（读到 FIN:down 后自行收尾）。
         let _ = write_ws_text(&mut *w, b"FIN:down").await;
         anyhow::Ok(())
     };
 
-    tokio::select! {
-        r = up => r?,
-        r = dn => r?,
+    // 一个方向结束不代表整条隧道结束：另一方向可能还有在途数据要写出去。
+    // 用 select 拿到"先完成的那一侧"，再给另一侧最多 5 秒收尾，避免尾部数据被 cancel 掉。
+    let mut up = Box::pin(up);
+    let mut dn = Box::pin(dn);
+    match futures_util::future::select(up.as_mut(), dn.as_mut()).await {
+        futures_util::future::Either::Left((r, _)) => {
+            r?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), dn.as_mut()).await;
+        }
+        futures_util::future::Either::Right((r, _)) => {
+            r?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), up.as_mut()).await;
+        }
     }
     Ok(())
 }
@@ -561,9 +596,17 @@ pub async fn serve_raw_ws_tunnel_with_ws_upstream(
         anyhow::Ok(())
     };
 
-    tokio::select! {
-        r = up => r?,
-        r = dn => r?,
+    let mut up = Box::pin(up);
+    let mut dn = Box::pin(dn);
+    match futures_util::future::select(up.as_mut(), dn.as_mut()).await {
+        futures_util::future::Either::Left((r, _)) => {
+            r?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), dn.as_mut()).await;
+        }
+        futures_util::future::Either::Right((r, _)) => {
+            r?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), up.as_mut()).await;
+        }
     }
     Ok(())
 }

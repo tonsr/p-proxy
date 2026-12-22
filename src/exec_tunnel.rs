@@ -28,11 +28,12 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::TcpStream;
 
-/// macOS 的 `forkpty` 落在 libutil 里，libc crate 只声明了符号、没带 link 属性，
-/// 不显式链接会在 macOS 上表现为 `Undefined symbols: _forkpty`。
+// macOS 的 forkpty 落在 libutil 里，libc crate 只声明了符号、没带 link 属性，
+// 不显式链接会在 macOS 上表现为 `Undefined symbols: _forkpty`。
+// edition 2024 起 extern 块本身也要 unsafe。
 #[cfg(target_os = "macos")]
 #[link(name = "util")]
-extern "C" {}
+unsafe extern "C" {}
 
 #[cfg(unix)]
 type PtyAsyncFd = tokio::io::unix::AsyncFd<FdGuard>;
@@ -168,8 +169,18 @@ fn fork_pty_raw(cmdline: &str, rows: u16, cols: u16) -> Result<(RawFd, libc::pid
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    let pid =
-        unsafe { libc::forkpty(&mut master_fd, std::ptr::null_mut(), std::ptr::null(), &mut winsz) };
+    // termp 的指针可变性在 BSD 和 Linux 上不一样：
+    // apple(bsd) 是 *mut termios，linux/android 是 *const termios，按平台分开写。
+    let pid = {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::forkpty(&mut master_fd, std::ptr::null_mut(), std::ptr::null_mut(), &mut winsz)
+        }
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            libc::forkpty(&mut master_fd, std::ptr::null_mut(), std::ptr::null(), &mut winsz)
+        }
+    };
     if pid < 0 {
         return Err(anyhow!("forkpty 失败: {}", std::io::Error::last_os_error()));
     }

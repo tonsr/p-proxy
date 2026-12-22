@@ -11,7 +11,7 @@
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -46,34 +46,7 @@ fn bridge(client: TcpStream, cmdline: &str) -> Result<()> {
     client.set_nonblocking(false).context("set_blocking")?;
     let _ = client.set_nodelay(true);
 
-    // 参数在 fork 之前全部准备好：fork 之后子进程只能做 async-signal-safe 的事，
-    // 任何分配（包括 CString::new）都可能卡在父进程的 malloc 锁上。
-    let (prog, args) = split_cmd(cmdline)?;
-    let mut owned: Vec<CString> = Vec::with_capacity(args.len() + 1);
-    owned.push(CString::new(prog.as_str()).context("程序名含 NUL")?);
-    for a in &args {
-        owned.push(CString::new(a.as_str()).context("参数含 NUL")?);
-    }
-    let mut argp: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-    argp.push(std::ptr::null());
-    let prog_ptr = argp[0];
-
-    // Android 的 mksh 拿不到 TERM 会退化成哑终端，补一个；整个进程只设一次。
-    static TERM_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    TERM_SET.get_or_init(|| unsafe { std::env::set_var("TERM", "xterm-256color") });
-
-    let mut master_fd: RawFd = -1;
-    let mut winsz = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
-    let pid = unsafe { libc::forkpty(&mut master_fd, std::ptr::null_mut(), std::ptr::null(), &mut winsz) };
-    if pid < 0 {
-        return Err(anyhow!("forkpty 失败: {}", std::io::Error::last_os_error()));
-    }
-    if pid == 0 {
-        // 子进程分支：pty 已经是它的控制终端，stdin/stdout/stderr 都指向 slave。
-        // 这里除了 execvp 什么都不做。
-        unsafe { libc::execvp(prog_ptr, argp.as_ptr()) };
-        unsafe { libc::_exit(127) };
-    }
+    let (master_fd, pid) = fork_pty_raw(cmdline, 40, 120)?;
 
     let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
     let mut from_client = client.try_clone().context("clone client")?;
@@ -144,6 +117,192 @@ fn split_cmd(cmdline: &str) -> Result<(String, Vec<String>)> {
     let mut it = cmdline.split_whitespace();
     let prog = it.next().ok_or_else(|| anyhow!("exec target 缺少命令"))?;
     Ok((prog.to_string(), it.map(str::to_string).collect()))
+}
+
+/// forkpty 起一个进程，返回 (主设备 fd, 子进程 pid)。
+///
+/// 所有分配（CString、argv 数组）都在 fork 之前做完：fork 之后子进程只能调
+/// async-signal-safe 的东西，碰 malloc 有卡在父进程锁上的风险。
+fn fork_pty_raw(cmdline: &str, rows: u16, cols: u16) -> Result<(RawFd, libc::pid_t)> {
+    let (prog, args) = split_cmd(cmdline)?;
+    let mut owned: Vec<CString> = Vec::with_capacity(args.len() + 1);
+    owned.push(CString::new(prog.as_str()).context("程序名含 NUL")?);
+    for a in &args {
+        owned.push(CString::new(a.as_str()).context("参数含 NUL")?);
+    }
+    let mut argp: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    argp.push(std::ptr::null());
+    let prog_ptr = argp[0];
+
+    // Android 的 mksh 拿不到 TERM 会退化成哑终端，补一个；整个进程只设一次。
+    static TERM_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    TERM_SET.get_or_init(|| unsafe { std::env::set_var("TERM", "xterm-256color") });
+
+    let mut master_fd: RawFd = -1;
+    let mut winsz = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pid =
+        unsafe { libc::forkpty(&mut master_fd, std::ptr::null_mut(), std::ptr::null(), &mut winsz) };
+    if pid < 0 {
+        return Err(anyhow!("forkpty 失败: {}", std::io::Error::last_os_error()));
+    }
+    if pid == 0 {
+        // 子进程分支：pty 已经是它的控制终端，stdin/stdout/stderr 都指向 slave。
+        // 这里除了 execvp 什么都不做。
+        unsafe { libc::execvp(prog_ptr, argp.as_ptr()) };
+        unsafe { libc::_exit(127) };
+    }
+    Ok((master_fd, pid))
+}
+
+/// 收掉子进程：先 SIGHUP（pty 是它的控制终端），不退再 SIGKILL，最后 waitpid 防僵尸。
+fn reap(pid: libc::pid_t) {
+    unsafe { libc::kill(pid, libc::SIGHUP) };
+    for _ in 0..20 {
+        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if r != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+}
+
+// ===== 异步 pty：反向隧道数据面要把 pty 当成异步双向流来用 =====
+
+struct FdGuard(RawFd);
+
+impl std::os::fd::AsRawFd for FdGuard {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+/// 一个跑在 pty 上的子进程，可以直接当异步双向流读写。
+pub struct PtyProcess {
+    fd: tokio::io::unix::AsyncFd<FdGuard>,
+    pid: libc::pid_t,
+}
+
+impl PtyProcess {
+    pub fn spawn(cmdline: &str) -> Result<Self> {
+        let (fd, pid) = fork_pty_raw(cmdline, 40, 120)?;
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            unsafe { libc::close(fd) };
+            return Err(anyhow!("pty 主设备设置非阻塞失败"));
+        }
+        Ok(Self { fd: tokio::io::unix::AsyncFd::new(FdGuard(fd))?, pid })
+    }
+}
+
+impl Drop for PtyProcess {
+    fn drop(&mut self) {
+        // fd 由 AsyncFd 里的 FdGuard 关闭；这里只负责把子进程收掉
+        reap(self.pid);
+    }
+}
+
+impl tokio::io::AsyncRead for PtyProcess {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            let mut guard = match me.fd.poll_read_ready_mut(cx) {
+                std::task::Poll::Ready(Ok(g)) => g,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let res = guard.try_io(|inner| {
+                let dst = buf.initialize_unfilled();
+                let n = unsafe {
+                    libc::read(inner.get_ref().as_raw_fd(), dst.as_mut_ptr() as *mut _, dst.len())
+                };
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    // 子进程退出后读 pty 主设备固定返回 EIO，按 EOF 处理
+                    if e.raw_os_error() == Some(libc::EIO) {
+                        return Ok(0);
+                    }
+                    Err(e)
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match res {
+                Ok(Ok(0)) => return std::task::Poll::Ready(Ok(())),
+                Ok(Ok(n)) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Ok(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for PtyProcess {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        loop {
+            let mut guard = match me.fd.poll_write_ready_mut(cx) {
+                std::task::Poll::Ready(Ok(g)) => g,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let res = guard.try_io(|inner| {
+                let n = unsafe {
+                    libc::write(inner.get_ref().as_raw_fd(), data.as_ptr() as *const _, data.len())
+                };
+                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+            });
+            match res {
+                Ok(r) => return std::task::Poll::Ready(r),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // pty 没有用户态缓冲，写进去就是进内核队列
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // 语义上"这边写完了"，对端是子进程：发 SIGHUP 让它收尾，
+        // 但不能关 fd，否则另一方向还没读完的数据会丢。
+        unsafe { libc::kill(self.pid, libc::SIGHUP) };
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 #[cfg(test)]

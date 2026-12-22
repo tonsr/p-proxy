@@ -337,7 +337,7 @@ pub struct RuleWssEchYaml {
 pub struct OpenTunnelEndpoint {
     pub tunnel_name: String,
     pub name: Option<String>,
-    /// 本机要暴露的服务地址，如 127.0.0.1:2222
+    /// 本机要暴露的服务：`host:port`，或 `exec:<命令行>`（回连时在该机器上 forkpty 起进程）
     pub target: String,
     /// 对端要监听的地址，如 0.0.0.0:30023
     #[serde(default = "default_registry", rename = "registry_address")]

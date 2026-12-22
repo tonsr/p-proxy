@@ -24,7 +24,7 @@
 | 三种上游 | `HTTP host:port`、`SOCKS5 host:port`（无认证上游）、`ws://` / `wss://` 隧道（`{domain}` 模板替换） |
 | 规则绑定 TCP 隧道 | 规则里声明的 `type: tcp` 端点在本地监听，流量经**这条规则的上游**转发到目标 |
 | 反向隧道 | `open-tunnels` 声明本机要开放的端口，ws 服务端那侧落地监听，访问对端端口即回到本机；控制面复用同一条 wss 入口，数据面每条连接独立建一条 ws |
-| exec 端点 | `target: exec:<命令>` 在本机 forkpty 拉起进程，连接上来直接就是它的 pty；shell、REPL 这类只认 stdio 的东西不用先装 socat / nc -e 就能挂进隧道 |
+| exec 端点 | `target: exec:<命令>` 在本机 forkpty 拉起进程，连接上来直接就是它的 pty；正向 `tunnels` 和反向 `open-tunnels` 都支持，shell、REPL 这类只认 stdio 的东西不用先装 socat / nc -e 就能挂进隧道 |
 | 上游多节点降级 | `target` 逗号分隔多个上游，按序降级；切成备选后粘滞，定期回试首选 |
 | 可观测性 | 内置 `/healthz` 回显节点与开关状态，`/metrics` 输出 Prometheus 文本指标 |
 | 配置校验 | 热加载前做字段级预校验，错误精确到行列，不允许半写部分生效 |
@@ -385,7 +385,15 @@ proxy_server:
           target: 127.0.0.1:18089               # 云电脑上真正要暴露的服务
           registry_address: 127.0.0.1:30023     # 41 上要监听的地址
           type: tcp
+        # target 也可以写 exec:<命令>，回连时在该机器上 forkpty 起进程，
+        # 不需要对端有任何现成服务：
+        # - tunnel_name: cloud-sh
+        #   target: 'exec:/bin/bash -i'
+        #   registry_address: 127.0.0.1:30024
 ```
+
+> `target: exec:<命令>` 在**控制连接所在的机器**上拉起进程（也就是跑 pxy 客户端那一侧），
+> 对端监听的端口一旦有人连入，回连的数据面就直接对接这个进程的 pty。
 
 41 侧只要 ws 入口开着、token 对得上，`rules` 可以是空的：
 
@@ -538,6 +546,10 @@ $ stty size
 - **连接上来就是完整 shell，没有任何认证**。`bind_address` 只能写 `127.0.0.1`，要暴露给别的机器就走反向隧道（`open-tunnels` 的 `target` 填这个本地端口），让端口通过 pxy 的 token / 用户权限体系出去。
 - 每条连接拉起一个独立进程，客户端断开或进程退出都会 `SIGHUP` 收尾，并 `waitpid` 回收，不留僵尸。
 - 命令行按空白切分，不解析引号；要带空格的参数就写个包装脚本。
+- 走**反向隧道**时同样适用，`target: 'exec:/bin/bash -i'` 写在 `open-tunnels` 里即可：
+  进程在跑 pxy 客户端那一侧拉起，对端监听的端口一旦有人连入，数据面直接对接这个 pty。
+- `exec` 端点给的是 **pty**，pty 默认是 cooked 模式：二进制数据里的 `0x03` / `0x04`
+  会被行规程当成信号和 EOF。要传文件先 `stty raw -echo`（实测 raw 下 1MB 二进制 md5 一致）。
 
 ---
 

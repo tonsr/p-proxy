@@ -362,10 +362,18 @@ async fn data_channel(cfg: &ReverseClientConfig, name: &str, seq: u64) -> Result
     crate::ws_upstream_raw::write_ws_binary_masked_zero(&mut w, &frame(MAGIC_REVERSE_DATA, body.as_bytes()))
         .await
         .context("send reverse data frame")?;
-    let tcp = TcpStream::connect(&decl.target)
+    let target = decl.target.clone();
+    // target 支持 exec:<命令>：对端不需要任何现成服务，本机 forkpty 起一个进程即可
+    if let Some(cmd) = crate::exec_tunnel::parse_target(&target) {
+        let pty = crate::exec_tunnel::PtyProcess::spawn(cmd)
+            .with_context(|| format!("spawn pty for {cmd}"))?;
+        tracing::debug!(tunnel = %name, seq, cmd, "reverse: data channel open (exec)");
+        return crate::ws_server::serve_raw_ws_tunnel_generic(r, w, pty).await;
+    }
+    let tcp = TcpStream::connect(&target)
         .await
-        .with_context(|| format!("connect local target {}", decl.target))?;
-    tracing::debug!(tunnel = %name, seq, target = %decl.target, "reverse: data channel open");
+        .with_context(|| format!("connect local target {target}"))?;
+    tracing::debug!(tunnel = %name, seq, target = %target, "reverse: data channel open");
     crate::ws_server::serve_raw_ws_tunnel_generic(r, w, tcp).await
 }
 

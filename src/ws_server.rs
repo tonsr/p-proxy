@@ -414,14 +414,16 @@ pub async fn serve_raw_ws_tunnel_with_tcp(
 }
 
 /// 与 `serve_raw_ws_tunnel_with_tcp` 同语义，但下游是任意读写半流（反向数据通道用）。
-pub async fn serve_raw_ws_tunnel_generic<R, W>(
+/// `tcp` 一侧同样接受任意双向流：`TcpStream`（普通 tcp 端点）或 pty 主设备（exec 端点）。
+pub async fn serve_raw_ws_tunnel_generic<R, W, T>(
     mut down_r: R,
     down_w: W,
-    tcp: TcpStream,
+    tcp: T,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use crate::ws_upstream_raw::{
         read_ws_frame_payload, write_ws_binary_masked_zero, write_ws_pong, write_ws_text,
@@ -429,7 +431,7 @@ where
     };
 
     let down_w = Arc::new(Mutex::new(down_w));
-    let (mut tr, mut tw) = tcp.into_split();
+    let (mut tr, mut tw) = tokio::io::split(tcp);
 
     let dw_up = Arc::clone(&down_w);
     let up = async move {

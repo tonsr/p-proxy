@@ -8,15 +8,34 @@
 //!
 //! 注意：连接上来的人拿到的是**启动者 uid 的完整 shell**，`bind_address` 只能写回环地址。
 
-use std::ffi::CString;
-use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::mpsc;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use tokio::net::{TcpListener, TcpStream};
+use anyhow::{Result, anyhow};
+use tokio::net::TcpListener;
+
+#[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use tokio::net::TcpStream;
+
+/// macOS 的 `forkpty` 落在 libutil 里，libc crate 只声明了符号、没带 link 属性，
+/// 不显式链接会在 macOS 上表现为 `Undefined symbols: _forkpty`。
+#[cfg(target_os = "macos")]
+#[link(name = "util")]
+extern "C" {}
+
+#[cfg(unix)]
+type PtyAsyncFd = tokio::io::unix::AsyncFd<FdGuard>;
 
 /// 判定并取出 `exec:` 后面的命令行。不是 exec 端点则返回 None。
 pub fn parse_target(target: &str) -> Option<&str> {
@@ -25,6 +44,7 @@ pub fn parse_target(target: &str) -> Option<&str> {
 }
 
 /// 持续监听，每个连接拉起一个独立进程。
+#[cfg(unix)]
 pub async fn run_listener(listener: TcpListener, bind: SocketAddr, cmdline: String) -> Result<()> {
     tracing::info!(%bind, cmd = %cmdline, "exec tunnel listening");
     loop {
@@ -39,6 +59,7 @@ pub async fn run_listener(listener: TcpListener, bind: SocketAddr, cmdline: Stri
 }
 
 /// 把一条 TCP 连接桥接到一个新拉起的 pty 进程上。
+#[cfg(unix)]
 fn bridge(client: TcpStream, cmdline: &str) -> Result<()> {
     let client = client.into_std().context("tcp -> std")?;
     // tokio 的 socket 是非阻塞的，into_std 之后必须切回阻塞，
@@ -113,6 +134,7 @@ fn bridge(client: TcpStream, cmdline: &str) -> Result<()> {
 }
 
 /// 按空白切分命令行。不解析引号——需要带空格的参数就用包装脚本。
+#[cfg(unix)]
 fn split_cmd(cmdline: &str) -> Result<(String, Vec<String>)> {
     let mut it = cmdline.split_whitespace();
     let prog = it.next().ok_or_else(|| anyhow!("exec target 缺少命令"))?;
@@ -123,6 +145,7 @@ fn split_cmd(cmdline: &str) -> Result<(String, Vec<String>)> {
 ///
 /// 所有分配（CString、argv 数组）都在 fork 之前做完：fork 之后子进程只能调
 /// async-signal-safe 的东西，碰 malloc 有卡在父进程锁上的风险。
+#[cfg(unix)]
 fn fork_pty_raw(cmdline: &str, rows: u16, cols: u16) -> Result<(RawFd, libc::pid_t)> {
     let (prog, args) = split_cmd(cmdline)?;
     let mut owned: Vec<CString> = Vec::with_capacity(args.len() + 1);
@@ -160,6 +183,7 @@ fn fork_pty_raw(cmdline: &str, rows: u16, cols: u16) -> Result<(RawFd, libc::pid
 }
 
 /// 收掉子进程：先 SIGHUP（pty 是它的控制终端），不退再 SIGKILL，最后 waitpid 防僵尸。
+#[cfg(unix)]
 fn reap(pid: libc::pid_t) {
     unsafe { libc::kill(pid, libc::SIGHUP) };
     for _ in 0..20 {
@@ -175,14 +199,17 @@ fn reap(pid: libc::pid_t) {
 
 // ===== 异步 pty：反向隧道数据面要把 pty 当成异步双向流来用 =====
 
+#[cfg(unix)]
 struct FdGuard(RawFd);
 
+#[cfg(unix)]
 impl std::os::fd::AsRawFd for FdGuard {
     fn as_raw_fd(&self) -> RawFd {
         self.0
     }
 }
 
+#[cfg(unix)]
 impl Drop for FdGuard {
     fn drop(&mut self) {
         if self.0 >= 0 {
@@ -192,11 +219,13 @@ impl Drop for FdGuard {
 }
 
 /// 一个跑在 pty 上的子进程，可以直接当异步双向流读写。
+#[cfg(unix)]
 pub struct PtyProcess {
-    fd: tokio::io::unix::AsyncFd<FdGuard>,
+    fd: PtyAsyncFd,
     pid: libc::pid_t,
 }
 
+#[cfg(unix)]
 impl PtyProcess {
     pub fn spawn(cmdline: &str) -> Result<Self> {
         let (fd, pid) = fork_pty_raw(cmdline, 40, 120)?;
@@ -211,6 +240,7 @@ impl PtyProcess {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PtyProcess {
     fn drop(&mut self) {
         // fd 由 AsyncFd 里的 FdGuard 关闭；这里只负责把子进程收掉
@@ -218,6 +248,7 @@ impl Drop for PtyProcess {
     }
 }
 
+#[cfg(unix)]
 impl tokio::io::AsyncRead for PtyProcess {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -260,6 +291,7 @@ impl tokio::io::AsyncRead for PtyProcess {
     }
 }
 
+#[cfg(unix)]
 impl tokio::io::AsyncWrite for PtyProcess {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
@@ -305,7 +337,73 @@ impl tokio::io::AsyncWrite for PtyProcess {
     }
 }
 
-#[cfg(test)]
+// ===== 非 Unix 平台的降级实现 =====
+
+/// Windows 没有 forkpty：exec 端点直接报错，其他能力（HTTP / SOCKS / ws 隧道）不受影响。
+#[cfg(not(unix))]
+pub async fn run_listener(
+    _listener: TcpListener,
+    bind: SocketAddr,
+    cmdline: String,
+) -> Result<()> {
+    Err(anyhow!("exec 端点依赖 forkpty，当前平台不支持（bind={bind}, cmd={cmdline}）"))
+}
+
+/// Windows 没有 fd / forkpty 这一套，反向隧道的 exec 数据面同样不可用。
+#[cfg(not(unix))]
+pub struct PtyProcess;
+
+#[cfg(not(unix))]
+impl PtyProcess {
+    pub fn spawn(cmdline: &str) -> Result<Self> {
+        Err(anyhow!("exec 端点依赖 forkpty，当前平台不支持: {cmdline}"))
+    }
+}
+
+// spawn 永远返回 Err；这两个 impl 只是让 data_channel 里的泛型约束在 Windows 上也能通过类型检查。
+#[cfg(not(unix))]
+impl tokio::io::AsyncRead for PtyProcess {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "exec tunnel unsupported on this platform",
+        )))
+    }
+}
+
+#[cfg(not(unix))]
+impl tokio::io::AsyncWrite for PtyProcess {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "exec tunnel unsupported on this platform",
+        )))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

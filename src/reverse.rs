@@ -121,6 +121,7 @@ async fn run_registry(listener: TcpListener, rt: Arc<TunnelRuntime>) {
     loop {
         match listener.accept().await {
             Ok((tcp, peer)) => {
+                let _ = tcp.set_nodelay(true);
                 let seq = rt.next_seq.fetch_add(1, Ordering::Relaxed);
                 {
                     let mut p = rt.pending.lock().unwrap();

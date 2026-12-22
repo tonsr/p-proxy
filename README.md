@@ -24,7 +24,7 @@
 | 三种上游 | `HTTP host:port`、`SOCKS5 host:port`（无认证上游）、`ws://` / `wss://` 隧道（`{domain}` 模板替换） |
 | 规则绑定 TCP 隧道 | 规则里声明的 `type: tcp` 端点在本地监听，流量经**这条规则的上游**转发到目标 |
 | 反向隧道 | `open-tunnels` 声明本机要开放的端口，ws 服务端那侧落地监听，访问对端端口即回到本机；控制面复用同一条 wss 入口，数据面每条连接独立建一条 ws |
-| exec 端点 | `target: exec:<命令>` 在本机 forkpty 拉起进程，连接上来直接就是它的 pty；正向 `tunnels` 和反向 `open-tunnels` 都支持，shell、REPL 这类只认 stdio 的东西不用先装 socat / nc -e 就能挂进隧道 |
+| exec 端点 | `target: exec:<命令>` 在本机 forkpty 拉起进程，连接上来直接就是它的 pty；正向 `tunnels` 和反向 `open-tunnels` 都支持，shell、REPL 这类只认 stdio 的东西不用先装 socat / nc -e 就能挂进隧道（Windows 无 forkpty，该端点不可用；macOS 自动链接 `libutil`） |
 | 上游多节点降级 | `target` 逗号分隔多个上游，按序降级；切成备选后粘滞，定期回试首选 |
 | 可观测性 | 内置 `/healthz` 回显节点与开关状态，`/metrics` 输出 Prometheus 文本指标 |
 | 配置校验 | 热加载前做字段级预校验，错误精确到行列，不允许半写部分生效 |

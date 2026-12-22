@@ -474,6 +474,7 @@ async fn main() -> anyhow::Result<()> {
                             continue;
                         }
                     };
+                    let _ = tcp.set_nodelay(true);
                     let acceptor = acceptor.clone();
                     let st2 = st.clone();
                     tokio::spawn(async move {
@@ -575,6 +576,7 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
             let permit = match acquire_conn(&conn_sem, &state, addr) {
                 Some(p) => p,
                 None => {
@@ -928,6 +930,7 @@ async fn run_tcp_tunnel_listener(
     tracing::info!(%bind_addr, "tcp tunnel listening");
     loop {
         let (mut client_stream, client_addr) = listener.accept().await?;
+        let _ = client_stream.set_nodelay(true);
         let rule = rule.clone();
         let target_host = target_host.clone();
         let events = Arc::clone(&events);

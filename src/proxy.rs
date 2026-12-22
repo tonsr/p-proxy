@@ -371,6 +371,7 @@ async fn forward_via_upstream_http_proxy(
 ) -> anyhow::Result<Response<BoxBody<Bytes, Infallible>>> {
     let addr = format!("{upstream_host}:{upstream_port}");
     let stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
     let stream = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(stream).await?;
     tokio::spawn(async move {

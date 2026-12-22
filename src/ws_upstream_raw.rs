@@ -90,6 +90,8 @@ pub async fn connect_wss_raw(
     let tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
+    // 隧道是交互式长连接，小包往返密集：关掉 Nagle，否则每个小写都要等 ACK
+    let _ = tcp.set_nodelay(true);
     tracing::debug!(addr = %connect_addr, tcp_host = %tcp_connect_host, "wss upstream: tcp connected");
 
     // let sni_name = if tls_sni_hostname.ends_with(".workers.dev") {
@@ -173,6 +175,7 @@ pub async fn connect_ws_raw(
     let mut tcp = TcpStream::connect(connect_addr)
         .await
         .with_context(|| format!("tcp connect {}", connect_addr))?;
+    let _ = tcp.set_nodelay(true);
     tracing::debug!(addr = %connect_addr, "ws upstream: tcp connected");
 
     let request = build_upgrade_request(

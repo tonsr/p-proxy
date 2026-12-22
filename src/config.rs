@@ -331,6 +331,30 @@ pub struct RuleWssEchYaml {
     pub ech_doh_cloudflare: bool,
 }
 
+/// 反向隧道声明：把本机（连接方 A）的 `target` 通过 `rule` 暴露到对端（B）的 `registry_address`。
+/// B 监听该地址，收到连接后通知 A 回连，数据经 ws 到达 A 的 target。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OpenTunnelEndpoint {
+    pub tunnel_name: String,
+    pub name: Option<String>,
+    /// 本机要暴露的服务地址，如 127.0.0.1:2222
+    pub target: String,
+    /// 对端要监听的地址，如 0.0.0.0:30023
+    #[serde(default = "default_registry", rename = "registry_address")]
+    pub registry_address: String,
+    /// 目前仅支持 tcp
+    #[serde(default = "default_tunnel_type", rename = "type")]
+    pub kind: String,
+}
+
+fn default_registry() -> String {
+    "127.0.0.1:0".to_string()
+}
+
+fn default_tunnel_type() -> String {
+    "tcp".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuleConfig {
     pub name: String,
@@ -339,6 +363,9 @@ pub struct RuleConfig {
     pub headers: Option<Vec<HeaderConfig>>,
     #[serde(default, rename = "tunnels", alias = "websocket-tunnel")]
     pub tunnels: Option<Vec<TunnelEndpoint>>,
+    /// 反向隧道：本机声明开放端口，由对端（B，ws 服务端）落地监听。
+    #[serde(default, rename = "open-tunnels", alias = "open_tunnels")]
+    pub open_tunnels: Option<Vec<OpenTunnelEndpoint>>,
     #[serde(default, rename = "wss-ech")]
     pub wss_ech: Option<RuleWssEchYaml>,
 }

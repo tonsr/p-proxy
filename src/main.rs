@@ -14,6 +14,7 @@ mod wss_ech;
 mod ui;
 mod metrics;
 mod ws_server;
+mod reverse;
 mod stats;
 
 use crate::config::load_config;
@@ -87,6 +88,8 @@ pub(crate) struct AppStateInner {
     pub metrics: Arc<metrics::Metrics>,
     /// 端口隧道监听句柄（key = "规则名|隧道名"）。保存配置时按需增删，使隧道热生效。
     pub tunnels: std::collections::HashMap<String, TunnelHandle>,
+    /// 反向隧道注册表（服务端侧）：对端声明的开放端口与挂起连接。
+    pub reverse_hub: Arc<reverse::ReverseHub>,
 }
 
 /// 端口隧道的运行规格：一条隧道 = 本地监听地址 + 经某规则转发到某目标。
@@ -173,6 +176,57 @@ fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpe
         }
     }
     out
+}
+
+/// 反向隧道：对有 `open-tunnels` 声明且上游为 ws/wss 的规则，各起一个常驻控制连接任务。
+/// 控制连接断了会自动退避重连，监听落地在对端（B），本机只负责回连与本地 target 转发。
+fn spawn_reverse_clients(cfg: &config::Config, compiled: &CompiledRules) {
+    let node = node_name().to_string();
+    let version = cfg.version.clone();
+    for rc in &cfg.proxy_server.rules {
+        let Some(decls) = rc.open_tunnels.as_ref().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Some(rule) = compiled.rules.iter().find(|r| r.name == rc.name) else {
+            tracing::warn!("reverse: rule {} 不存在，跳过 open-tunnels", rc.name);
+            continue;
+        };
+        let ws_up = rule.targets.iter().find_map(|t| match t {
+            model::UpstreamTarget::WsProxy {
+                url_template,
+                headers,
+                wss_ech,
+            } => Some((url_template.clone(), headers.clone(), wss_ech.clone())),
+            _ => None,
+        });
+        let Some((url_template, headers, wss_ech)) = ws_up else {
+            tracing::warn!(
+                "reverse: rule {} 没有 ws/wss 上游，反向隧道需要 ws 上游",
+                rc.name
+            );
+            continue;
+        };
+        let decls: Vec<reverse::TunnelDecl> = decls
+            .iter()
+            .map(|d| reverse::TunnelDecl {
+                name: d.tunnel_name.clone(),
+                target: d.target.clone(),
+                registry: d.registry_address.clone(),
+                kind: d.kind.clone(),
+            })
+            .collect();
+        let client_cfg = reverse::ReverseClientConfig {
+            rule_name: rc.name.clone(),
+            url_template,
+            headers,
+            wss_ech,
+            version: version.clone(),
+            node: node.clone(),
+            decls,
+        };
+        tokio::spawn(async move { reverse::run_client(client_cfg).await });
+        tracing::info!(rule = %rc.name, "reverse: client task started");
+    }
 }
 
 /// 启动隧道监听。绑定失败不当作致命错误：记 Failed 状态交给 UI 亮红灯，其余隧道照常工作。
@@ -288,6 +342,7 @@ async fn main() -> anyhow::Result<()> {
         let h = spawn_tunnel(spec, Arc::clone(&events));
         tunnel_handles.insert(key, h);
     }
+    spawn_reverse_clients(&cfg, &rules);
     // 事件流定时快照：活跃连接、WS 连接、吞吐增量、失败计数。
     // 吞吐曲线直接用某个段里的 bytes/s，下游不用自己轮询算差分。
     if cfg.events.stream.enable {
@@ -366,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
             .cloned()
             .unwrap_or_else(|| Arc::new(metrics::Metrics::new(false))),
         tunnels: tunnel_handles,
+        reverse_hub: Arc::new(reverse::ReverseHub::new()),
     };
     let state: AppState = Arc::new(RwLock::new(inner));
 
@@ -1169,20 +1225,58 @@ async fn route_http(
                             }
                         };
                         let mut stream = hyper_util::rt::TokioIo::new(upgraded);
-                        // 首帧 CONNECT：0x01 | ulen(u16 BE) | "host:port"
-                        let proxy_target = match tokio::time::timeout(
+                        // 首帧分流：0x01 正向代理 / 0x02 反向控制 / 0x03 反向数据
+                        let first = match tokio::time::timeout(
                             std::time::Duration::from_secs(300),
-                            ws_server::read_connect_frame(&mut stream),
+                            ws_server::read_first_frame(&mut stream),
                         )
                         .await
                         {
-                            Ok(Ok(t)) => t,
+                            Ok(Ok(f)) => f,
                             Ok(Err(e)) => {
-                                reject(format!("bad CONNECT frame: {e:#}"));
+                                reject(format!("bad first frame: {e:#}"));
                                 return;
                             }
                             Err(_) => {
-                                reject("CONNECT frame timeout".to_string());
+                                reject("first frame timeout".to_string());
+                                return;
+                            }
+                        };
+                        let proxy_target = match first {
+                            ws_server::FirstFrame::Connect(t) => t,
+                            ws_server::FirstFrame::Register(payload) => {
+                                let hub = {
+                                    let g = state.read().await;
+                                    g.reverse_hub.clone()
+                                };
+                                let (r, w) = tokio::io::split(stream);
+                                let shared: crate::reverse::SharedWriter = Arc::new(
+                                    tokio::sync::Mutex::new(Box::new(w) as crate::reverse::BoxWriter),
+                                );
+                                let r: crate::reverse::BoxReader = Box::new(r);
+                                if let Err(e) =
+                                    crate::reverse::serve_register(hub, payload, r, shared).await
+                                {
+                                    tracing::warn!(%client_addr, "reverse control ended: {e:#}");
+                                }
+                                if let Some(m) = metrics() {
+                                    m.on_ws_close();
+                                }
+                                return;
+                            }
+                            ws_server::FirstFrame::ReverseData { key, seq } => {
+                                let hub = {
+                                    let g = state.read().await;
+                                    g.reverse_hub.clone()
+                                };
+                                if let Err(e) =
+                                    crate::reverse::serve_reverse_data(hub, &key, seq, stream).await
+                                {
+                                    tracing::warn!(%client_addr, tunnel = %key, seq, "reverse data ended: {e:#}");
+                                }
+                                if let Some(m) = metrics() {
+                                    m.on_ws_close();
+                                }
                                 return;
                             }
                         };

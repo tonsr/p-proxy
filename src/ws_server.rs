@@ -325,6 +325,81 @@ pub async fn read_connect_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(target)
 }
 
+/// 首帧分流结果。
+pub enum FirstFrame {
+    /// `0x01`：正向代理，目标是 host:port
+    Connect(String),
+    /// `0x02`：反向隧道控制连接，声明要开放的端口
+    Register(crate::reverse::RegisterPayload),
+    /// `0x03`：反向隧道数据连接，`node/name#seq`
+    ReverseData { key: String, seq: u64 },
+}
+
+/// 读首帧并按 magic 分流；`0x02/0x03` 与 `0x01` 共用 `magic | len(u16 BE) | body` 布局。
+pub async fn read_first_frame<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+) -> anyhow::Result<FirstFrame> {
+    use crate::ws_upstream_raw::{read_ws_frame_payload, WsFrameResult};
+    let frame = read_ws_frame_payload(r)
+        .await
+        .context("read first frame")?
+        .context("connection closed before first frame")?;
+    let buf = match frame {
+        WsFrameResult::Binary(b) => b,
+        _ => anyhow::bail!("first frame is not binary"),
+    };
+    if buf.is_empty() {
+        anyhow::bail!("empty first frame");
+    }
+    let magic = buf[0];
+    if magic == 0x01 {
+        return Ok(FirstFrame::Connect(read_connect_body(&buf)?));
+    }
+    if buf.len() < 3 {
+        anyhow::bail!("first frame too short for magic {magic:#04x}");
+    }
+    let blen = ((buf[1] as usize) << 8) | buf[2] as usize;
+    if 3 + blen > buf.len() {
+        anyhow::bail!("first frame body length invalid: {blen}");
+    }
+    let body = &buf[3..3 + blen];
+    match magic {
+        crate::reverse::MAGIC_REGISTER => {
+            let payload: crate::reverse::RegisterPayload =
+                serde_json::from_slice(body).context("reverse register payload not valid JSON")?;
+            Ok(FirstFrame::Register(payload))
+        }
+        crate::reverse::MAGIC_REVERSE_DATA => {
+            let s = std::str::from_utf8(body).context("reverse data key not utf8")?;
+            let (key, seq) = s
+                .rsplit_once('#')
+                .context("reverse data frame missing '#'")?;
+            let seq: u64 = seq.parse().context("reverse data seq invalid")?;
+            if key.is_empty() {
+                anyhow::bail!("reverse data key empty");
+            }
+            Ok(FirstFrame::ReverseData {
+                key: key.to_string(),
+                seq,
+            })
+        }
+        other => anyhow::bail!("unknown first frame magic {other:#04x}"),
+    }
+}
+
+fn read_connect_body(buf: &[u8]) -> anyhow::Result<String> {
+    if buf.len() < 3 {
+        anyhow::bail!("invalid CONNECT frame magic");
+    }
+    let ulen = ((buf[1] as usize) << 8) | buf[2] as usize;
+    if ulen == 0 || 3 + ulen > buf.len() {
+        anyhow::bail!("CONNECT frame target length invalid: {ulen}");
+    }
+    Ok(std::str::from_utf8(&buf[3..3 + ulen])
+        .context("CONNECT target not utf8")?
+        .to_string())
+}
+
 /// 服务端 raw WS ←→ TCP 目标。二进制帧透传，文本帧做控制，与客户端侧 `bridge_to_ws_upstream` 对称：
 ///   `FIN:up`   → 半关闭目标写端（继续读目标直到 EOF）
 ///   `FIN:down` → 目标读完，通知下游
@@ -334,12 +409,25 @@ pub async fn serve_raw_ws_tunnel_with_tcp(
     down_stream: TokioIo<hyper::upgrade::Upgraded>,
     tcp: TcpStream,
 ) -> anyhow::Result<()> {
+    let (down_r, down_w) = tokio::io::split(down_stream);
+    serve_raw_ws_tunnel_generic(down_r, down_w, tcp).await
+}
+
+/// 与 `serve_raw_ws_tunnel_with_tcp` 同语义，但下游是任意读写半流（反向数据通道用）。
+pub async fn serve_raw_ws_tunnel_generic<R, W>(
+    mut down_r: R,
+    down_w: W,
+    tcp: TcpStream,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use crate::ws_upstream_raw::{
         read_ws_frame_payload, write_ws_binary_masked_zero, write_ws_pong, write_ws_text,
         WsFrameResult,
     };
 
-    let (mut down_r, down_w) = tokio::io::split(down_stream);
     let down_w = Arc::new(Mutex::new(down_w));
     let (mut tr, mut tw) = tcp.into_split();
 

@@ -15,6 +15,7 @@ mod ui;
 mod metrics;
 mod ws_server;
 mod reverse;
+mod exec_tunnel;
 mod stats;
 
 use crate::config::load_config;
@@ -100,6 +101,9 @@ pub(crate) struct TunnelSpec {
     pub bind_addr: SocketAddr,
     pub target_host: String,
     pub target_port: u16,
+    /// `target: exec:<命令行>` 时的命令；此时 target_host/target_port 只是占位，
+    /// 不走任何上游，也不使用 rule。
+    pub exec_cmd: Option<String>,
     pub rule: model::Rule,
 }
 
@@ -109,6 +113,7 @@ impl TunnelSpec {
         self.bind_addr == o.bind_addr
             && self.target_host == o.target_host
             && self.target_port == o.target_port
+            && self.exec_cmd == o.exec_cmd
             && self.rule_name == o.rule_name
     }
 }
@@ -153,15 +158,23 @@ fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpe
                     continue;
                 }
             };
-            let (target_host, target_port) = match ep.target.rfind(':') {
-                Some(i) => {
-                    let host = ep.target[..i].to_string();
-                    let port: u16 = ep.target[i + 1..].parse().unwrap_or(22);
-                    (host, port)
+            // exec 端点不走上游：target 写成 exec:<命令行>，accept 后直接 forkpty。
+            let (target_host, target_port, exec_cmd) = match exec_tunnel::parse_target(&ep.target) {
+                Some(cmd) => ("exec".to_string(), 0u16, Some(cmd.to_string())),
+                None => {
+                    let (h, p) = match ep.target.rfind(':') {
+                        Some(i) => {
+                            let host = ep.target[..i].to_string();
+                            let port: u16 = ep.target[i + 1..].parse().unwrap_or(22);
+                            (host, port)
+                        }
+                        None => (ep.target.clone(), 22u16),
+                    };
+                    (h, p, None)
                 }
-                None => (ep.target.clone(), 22u16),
             };
             let Some(rule) = compiled.rules.iter().find(|r| r.name == rule_cfg.name).cloned() else {
+                // exec 端点不需要上游，但 rule 名用于隧道归属与 UI 展示，仍然要求存在
                 tracing::warn!("tcp tunnel {}: rule {} 不存在，跳过", ep.tunnel_name, rule_cfg.name);
                 continue;
             };
@@ -171,6 +184,7 @@ fn tunnel_specs(cfg: &config::Config, compiled: &CompiledRules) -> Vec<TunnelSpe
                 bind_addr,
                 target_host,
                 target_port,
+                exec_cmd,
                 rule,
             });
         }
@@ -234,7 +248,10 @@ fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> TunnelHandle {
     let status = std::sync::Arc::new(std::sync::Mutex::new(TunnelStatus::Listening));
     let ev_key = spec.key.clone();
     let ev_bind = spec.bind_addr.to_string();
-    let ev_target = format!("{}:{}", spec.target_host, spec.target_port);
+    let ev_target = match &spec.exec_cmd {
+        Some(cmd) => format!("exec:{cmd}"),
+        None => format!("{}:{}", spec.target_host, spec.target_port),
+    };
     let std_listener = match std::net::TcpListener::bind(spec.bind_addr) {
         Ok(l) => l,
         Err(e) => {
@@ -268,13 +285,17 @@ fn spawn_tunnel(spec: TunnelSpec, events: Arc<events::Events>) -> TunnelHandle {
     let bind_addr = spec.bind_addr;
     let rule = spec.rule.clone();
     let (host, port) = (spec.target_host.clone(), spec.target_port);
+    let exec_cmd = spec.exec_cmd.clone();
     let key = spec.key.clone();
     events.note("tunnel.up", || {
         serde_json::json!({ "key": ev_key, "bind": ev_bind, "target": ev_target })
     });
     let st = std::sync::Arc::clone(&status);
     let handle = tokio::spawn(async move {
-        let r = run_tcp_tunnel_listener(listener, bind_addr, rule, host, port, events).await;
+        let r = match exec_cmd {
+            Some(cmd) => exec_tunnel::run_listener(listener, bind_addr, cmd).await,
+            None => run_tcp_tunnel_listener(listener, bind_addr, rule, host, port, events).await,
+        };
         if let Err(e) = &r {
             tracing::warn!(tunnel = %key, "tcp tunnel exited: {e:#}");
             *st.lock().unwrap() = TunnelStatus::Failed(format!("{e:#}"));

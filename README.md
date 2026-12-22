@@ -24,6 +24,7 @@
 | 三种上游 | `HTTP host:port`、`SOCKS5 host:port`（无认证上游）、`ws://` / `wss://` 隧道（`{domain}` 模板替换） |
 | 规则绑定 TCP 隧道 | 规则里声明的 `type: tcp` 端点在本地监听，流量经**这条规则的上游**转发到目标 |
 | 反向隧道 | `open-tunnels` 声明本机要开放的端口，ws 服务端那侧落地监听，访问对端端口即回到本机；控制面复用同一条 wss 入口，数据面每条连接独立建一条 ws |
+| exec 端点 | `target: exec:<命令>` 在本机 forkpty 拉起进程，连接上来直接就是它的 pty；shell、REPL 这类只认 stdio 的东西不用先装 socat / nc -e 就能挂进隧道 |
 | 上游多节点降级 | `target` 逗号分隔多个上游，按序降级；切成备选后粘滞，定期回试首选 |
 | 可观测性 | 内置 `/healthz` 回显节点与开关状态，`/metrics` 输出 Prometheus 文本指标 |
 | 配置校验 | 热加载前做字段级预校验，错误精确到行列，不允许半写部分生效 |
@@ -208,6 +209,10 @@ proxy_server:
       name: 生产库
       target: 10.21.5.6:5432
       bind_address: 127.0.0.1:15432
+    - tunnel_name: dev-shell
+      name: 本机 shell
+      target: 'exec:/system/bin/sh -i'   # exec: = 本地拉起进程，不经过任何上游
+      bind_address: 127.0.0.1:12222
 ```
 
 ---
@@ -494,6 +499,45 @@ proxy_server:
 ```
 
 TLS 监听端口只服务 `web_ui.path` 与 `ws_proxy.path`，代理端口行为不变。适合「内网明文 + 对外只开加密入口」的部署方式。
+
+---
+
+### 案例 9：把手机上的 shell 挂进隧道（exec 端点）
+
+**痛点**：Android 上想让 p-proxy 代理一个 shell，但 `sh` 不是 TCP 服务。常规做法是先装 socat 或者赌 `nc -e`（多数 Android 的 toybox 编译时砍掉了 `-e`），还得自己处理 pty，否则连上去没有提示符、方向键和 Ctrl-C 全废。
+
+**做法**：`target` 写 `exec:` 前缀，p-proxy 自己 `forkpty` 拉起进程，**不经过任何上游**。
+
+```yaml
+rules:
+  - name: local-shell
+    target: HTTP 127.0.0.1:1          # 占位，exec 端点不使用上游
+    tunnels:
+      - tunnel_name: android-sh
+        name: 手机 shell
+        target: 'exec:/system/bin/sh -i'
+        bind_address: 127.0.0.1:12222  # 别写 0.0.0.0
+```
+
+```bash
+# 手机本身（Termux / adb shell 里都行）
+./p-proxy
+# 另一个终端或 pxy 隧道对端
+nc 127.0.0.1 12222
+$ tty
+/dev/pts/0
+$ stty size
+40 120
+```
+
+拿到的是**真 pty**：有提示符、有回显、行编辑和 Ctrl-C 正常，`winsize` 默认 40×120，`TERM` 会补成 `xterm-256color`。
+
+要点：
+
+- 权限就是你启动 p-proxy 的那个 uid：app 里起就是 app 权限，`su -c` 起就是 root。
+- **连接上来就是完整 shell，没有任何认证**。`bind_address` 只能写 `127.0.0.1`，要暴露给别的机器就走反向隧道（`open-tunnels` 的 `target` 填这个本地端口），让端口通过 pxy 的 token / 用户权限体系出去。
+- 每条连接拉起一个独立进程，客户端断开或进程退出都会 `SIGHUP` 收尾，并 `waitpid` 回收，不留僵尸。
+- 命令行按空白切分，不解析引号；要带空格的参数就写个包装脚本。
 
 ---
 
